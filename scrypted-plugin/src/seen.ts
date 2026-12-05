@@ -368,3 +368,8 @@ export class KeyedQueue {
         return result;
     }
 }
+
+// Confirming "not an animal" or "unknown" would record a species that does not exist: the reviewer picks a species, or Unidentified animal, instead.
+export function isConfirmableSpecies(species: string): boolean {
+    return species !== 'not_animal' && species !== 'unknown';
+}

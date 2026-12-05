@@ -115,6 +115,9 @@ export const PANEL_CSS = [BASE_CSS, SURFACE_CSS, HEARD_HERO_CSS, css`
   .simple-list { display: grid; margin: 0; padding: 0; list-style: none; }
   .simple-list li { display: flex; min-height: var(--lu-target); align-items: center; justify-content: space-between; gap: var(--lu-space-3); border-bottom: 1px solid var(--lu-edge); color: var(--lu-ink-2); font-size: var(--lu-type-label); }
   .simple-list li:last-child { border-bottom: 0; }
+  .alert-list li { padding-block: var(--lu-space-2); }
+  .alert-copy { display: grid; gap: var(--lu-space-1); min-width: 0; }
+  .alert-copy strong { font-size: var(--lu-type-label); }
   .simple-list strong { color: var(--lu-ink); font-variant-numeric: tabular-nums; }
   .empty-inline { padding: var(--lu-space-3) 0; color: var(--lu-ink-2); font-size: var(--lu-type-label); }
   .health-tile { display: flex; min-width: 0; flex-direction: column; gap: var(--lu-space-2); padding: var(--lu-space-4); }

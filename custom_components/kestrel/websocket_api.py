@@ -289,10 +289,19 @@ async def ws_visit_undo(
     )
 
 
-@websocket_api.websocket_command({vol.Required("type"): "kestrel/review"})
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "kestrel/review",
+        vol.Optional("scope"): vol.In(("camera_alerts",)),
+        vol.Optional("camera_id"): str,
+    }
+)
 @websocket_api.async_response
 async def ws_review(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
-    await _async_api_call(hass, connection, msg, "GET", "review")
+    """The visits that may need a look. With `scope` "camera_alerts" (and optionally a `camera_id`): the newest camera visits nobody has
+    judged yet, allowed and held alike, for the alert review. Without a scope, the existing list."""
+    params = {key: msg[key] for key in ("scope", "camera_id") if key in msg}
+    await _async_api_call(hass, connection, msg, "GET", "review", params=params or None)
 
 
 @websocket_api.websocket_command(

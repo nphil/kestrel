@@ -72,6 +72,9 @@ export interface ModelCall {
   role: "named" | "agree" | "other";
 }
 
+/** The camera alert decision Kestrel made when a new camera visit was created; absent on older visits and on heard ones. */
+export interface SeenAlert { allowed: boolean; reason: "allowed" | "muted" | "camera_off" | "unnamed" }
+
 export interface Visit {
   id: string;
   camera: { id: string | number; name: string };
@@ -88,6 +91,7 @@ export interface Visit {
   suggestions: VisitSuggestion[];
   firstEver: boolean;
   muted: boolean;
+  seenAlert?: SeenAlert;
   audio?: string | null;
   /** The untouched recording, when `audio` is a cleaned preview of it. */
   audioOriginal?: string | null;
@@ -158,10 +162,13 @@ export interface Species {
 /** Who took a species' reference photo and under which licence (`referenceImageInfoUrl`). Any part may be "", `page` is an https link or "". */
 export interface PhotoCredit { source: string; credit: string; licence: string; page: string }
 
+/** One camera's alerts over the last `days` days. `reviewedAllowed` counts definite verdicts (animal or not) on allowed visits; unknown is apart. Reviewed samples, not a rate over all visits. */
+export interface AlertReviewStats { days: number; allowed: number; held: number; reviewedAllowed: number; notAnimalAllowed: number; unknownAllowed: number; confirmedHeld: number }
+
 export interface Health {
   detector: { name: string; provider: string; avgMs: number | null; checksToday: number };
   gpu: { usedMiB: number; totalMiB: number; util: number };
-  cameras: Array<{ id: string | number; checksToday: number; emptyChecksToday: number; visitsToday: number }>;
+  cameras: Array<{ id: string | number; checksToday: number; emptyChecksToday: number; visitsToday: number; /** Absent from a plugin that predates the alert review. */ alerts?: AlertReviewStats }>;
   storage: { dbMB: number; mediaMB: number; budgetMB: number };
   /** The camera clips Kestrel keeps for people. They live on the NAS, outside the working space that `storage` measures, and nothing deletes them by itself. */
   clips?: { stored: { count: number; bytes: number } };

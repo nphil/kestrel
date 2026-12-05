@@ -199,7 +199,7 @@ async function refreshBench(): Promise<void> {
     benchSpecies = state.species.map((item) => ({ ...item, first: iso(item.first), last: iso(item.last) }));
   } catch { /* no bench running: the page shows its fixtures only */ }
 }
-const health: Health = { detector: { name: "EVA Wildlife", provider: "ONNX", avgMs: 38, checksToday: 124 }, gpu: { usedMiB: 3900, totalMiB: 23040, util: 22 }, cameras: [{ id: 88, checksToday: 80, emptyChecksToday: 11, visitsToday: 4 }, { id: 103, checksToday: 26, emptyChecksToday: 5, visitsToday: 2 }, { id: 104, checksToday: 18, emptyChecksToday: 2, visitsToday: 1 }], storage: { dbMB: 41.4, mediaMB: 98.2, budgetMB: 300 }, clips: { stored: { count: 312, bytes: 1_400_000_000 } }, birdnet: { online: true, lastHeardAt: new Date(now - 11 * 60_000).toISOString() }, corrections: { total: 18, sinceRetrain: 4 } };
+const health: Health = { detector: { name: "EVA Wildlife", provider: "ONNX", avgMs: 38, checksToday: 124 }, gpu: { usedMiB: 3900, totalMiB: 23040, util: 22 }, cameras: [{ id: 88, checksToday: 80, emptyChecksToday: 11, visitsToday: 4, alerts: { days: 30, allowed: 41, held: 17, reviewedAllowed: 12, notAnimalAllowed: 5, unknownAllowed: 2, confirmedHeld: 3 } }, { id: 103, checksToday: 26, emptyChecksToday: 5, visitsToday: 2, alerts: { days: 30, allowed: 9, held: 0, reviewedAllowed: 0, notAnimalAllowed: 0, unknownAllowed: 1, confirmedHeld: 0 } }, { id: 104, checksToday: 18, emptyChecksToday: 2, visitsToday: 1 }], storage: { dbMB: 41.4, mediaMB: 98.2, budgetMB: 300 }, clips: { stored: { count: 312, bytes: 1_400_000_000 } }, birdnet: { online: true, lastHeardAt: new Date(now - 11 * 60_000).toISOString() }, corrections: { total: 18, sinceRetrain: 4 } };
 
 // ---- reference recordings: what `kestrel/species/reference` answers (Xeno-canto, or iNaturalist when there is no key) ------------------------------
 // The panel never talks to those sites: every clip is a signed media link (`species_sound`), which dev/serve.mjs answers with dev/fixtures/call.mp3.
@@ -230,7 +230,7 @@ function referenceAnswer(name: string): ReferenceSounds {
 // in sessionStorage for this tab, and are removed from the address, so the panel's own addresses stay exactly /kestrel/<view>[?s=|?v=] and a
 // reload keeps the theme and the signing epoch (the server did not restart because the page did).
 const SETTINGS_KEY = "kestrel-harness";
-const SETTING_NAMES = ["theme", "epoch", "toolbar", "sidebar", "kiosk", "safe", "latency", "admin", "clipfail", "clipdelay", "clip", "keep", "bench", "quiet", "cards", "fail", "about", "spectrogram", "recordings", "retentionfail"];
+const SETTING_NAMES = ["theme", "epoch", "toolbar", "sidebar", "kiosk", "safe", "latency", "admin", "clipfail", "clipdelay", "clip", "keep", "bench", "quiet", "cards", "fail", "about", "spectrogram", "recordings", "retentionfail", "alerts"];
 const settings0: Record<string, string> = (() => {
   try { return JSON.parse(window.sessionStorage.getItem(SETTINGS_KEY) ?? "{}") as Record<string, string>; } catch { return {}; }
 })();
@@ -280,10 +280,49 @@ const ABOUT_DELAY_MS = 2_000;
 const describedSpecies = new Set<string>();
 const speciesList = (): Species[] => [...benchSpecies, ...species.filter((item) => !benchSpecies.some((own) => own.species === item.species))];
 
+// ---- the camera-alert review (`kestrel/review` with scope camera_alerts) --------------------------------------------------------------------------------
+// Harness settings: `alerts=empty` is a queue with nothing in it; `fail=alertsave` makes saving an answer fail; `fail=alerts` makes loading the queue fail. The last card has no picture.
+const alertVisit = (n: number, species: string, extra: Partial<Visit> = {}): Visit => ({ ...createVisit(), id: `fx-alert-${n}`, camera: { id: 88, name: "Backyard" }, startedAt: now - n * 37 * 60_000, species, grp: "mammal", status: "auto", score: 0.7, heard: null, firstEver: false, clip: { state: "none" }, suggestions: [{ species: "Common Raccoon", why: "model" }], snapshot: media("snapshot", `fx-alert-${n}`), crop: media("crop", `fx-alert-${n}`), seenAlert: { allowed: true, reason: "allowed" }, ...extra });
+const alertSeed = (): Visit[] => setting("alerts") === "empty" ? [] : [
+  alertVisit(1, "Eastern Gray Squirrel"),
+  alertVisit(2, "Unidentified animal", { seenAlert: { allowed: false, reason: "unnamed" }, score: 0.4 }),
+  alertVisit(3, "Common Raccoon", { camera: { id: 104, name: "Front Door" } }),
+  alertVisit(4, "not_animal", { status: "learned", seenAlert: { allowed: false, reason: "camera_off" } }),
+  alertVisit(5, "White-tailed Deer", { snapshot: null, crop: null }),
+];
+const alertQueue: Visit[] = alertSeed();
+const alertDone = new Map<string, Visit>();
+const alertId = (message: Record<string, unknown>): boolean => alertQueue.some((item) => item.id === message.visit_id) || alertDone.has(String(message.visit_id));
+
+function answerAlert(type: string, message: Record<string, unknown>): unknown {
+  const id = String(message.visit_id);
+  if (type === "kestrel/visit/undo") {
+    const before = alertDone.get(id);
+    if (!before) throw Object.assign(new Error("Undo window has expired"), { code: "conflict" });
+    alertDone.delete(id);
+    alertQueue.unshift(before);
+    return before;
+  }
+  if (fails("alertsave")) throw new Error("Kestrel could not save that");
+  const at = alertQueue.findIndex((item) => item.id === id);
+  if (at < 0) throw Object.assign(new Error("Visit not found"), { code: "not_found" });
+  const current = alertQueue[at];
+  const target = type === "kestrel/visit/confirm" ? current.species : String(message.species ?? "unknown");
+  if (type === "kestrel/visit/confirm" && (target === "not_animal" || target === "unknown")) throw Object.assign(new Error("Pick a species instead"), { code: "invalid_format" });
+  alertQueue.splice(at, 1);
+  alertDone.set(id, current);
+  return { ...current, species: target === "not_animal" ? "Not an animal" : target, status: type === "kestrel/visit/confirm" ? "confirmed" : target === "not_animal" ? "not_animal" : target === "unknown" ? "unknown" : "corrected" };
+}
+
 function answer(message: Record<string, unknown>): unknown {
   const type = String(message.type ?? "");
   let result: unknown;
   if (type === "kestrel/cameras") result = cameras;
+    else if ((type === "kestrel/visit/correct" || type === "kestrel/visit/confirm" || type === "kestrel/visit/undo") && alertId(message)) result = answerAlert(type, message);
+    else if (type === "kestrel/review" && message.scope === "camera_alerts") {
+      if (fails("alerts")) throw new Error("Kestrel could not load the alert queue");
+      result = { items: alertQueue.filter((item) => !message.camera_id || String(item.camera.id) === message.camera_id) };
+    }
     else if (type === "kestrel/visits") {
       const wanted = typeof message.species === "string" ? message.species : null;
       const kind = message.kind === "seen" || message.kind === "heard" ? message.kind : null;

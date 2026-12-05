@@ -21,7 +21,7 @@ import { parseLongPollTimeoutMs } from './longpoll';
 import { captureDetection, captureLivePicture, classifyCrop, embedCrop, ensureMediaDirectories, saveCapture } from './media';
 import { commonnessFor } from './seasonal';
 import { SEASONAL_PRIOR } from './seasonal-prior';
-import { KeyedQueue, SameMomentTracker, UNIDENTIFIED_ANIMAL, decideSeenAlert, decideSeenCommit, findEventsRecorderClip, isSeenAlertMode, mergeSeenDetection, normalizedTime } from './seen';
+import { KeyedQueue, SameMomentTracker, UNIDENTIFIED_ANIMAL, decideSeenAlert, decideSeenCommit, findEventsRecorderClip, isConfirmableSpecies, isSeenAlertMode, mergeSeenDetection, normalizedTime } from './seen';
 import type { SeenAlertMode } from './seen';
 import { ALIGN_MIN_SAMPLES, KestrelStore, parseHighlightKind, parseSpeciesPeriod, type ClipSource, type EventItem, type EventsResponse, type PurgeResult, type Visit, type VisitGroup, type VisitKind, type VisitStatus } from './store';
 import { sdk } from './sdkFix';
@@ -1033,6 +1033,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         const current = this.db.getVisit(id);
         const raw = this.db.getRawVisit(id);
         if (!current || !raw) throw Object.assign(new Error('Visit not found'), { status: 404 });
+        if (!isConfirmableSpecies(current.species)) throw Object.assign(new Error('Pick a species, or Unidentified animal, instead of confirming this one'), { status: 400 });
         const from = current.species;
         const updated: Visit = { ...current, status: 'confirmed', review: false };
         if (alsoHeard && updated.kind === 'seen') {
@@ -1114,7 +1115,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         const lastHeardAt = Number(this.db.getSetting('birdnetLastHeardAt', '0')) || null;
         const stats = this.db.correctionStats();
         const now = Date.now();
-        const counterItems = [...this.cameras.keys()].map(id => ({ id, ...this.db.cameraDailyStats(id, now) }));
+        const counterItems = [...this.cameras.keys()].map(id => ({ id, ...this.db.cameraDailyStats(id, now), alerts: this.db.alertReviewStats(id, now - 30 * 86_400_000) }));
         // What waits on something else (the detector, nvidia-smi, the disk) is asked together, not one after the other.
         const [detectorSettings, gpu, mediaBytes, databaseFiles] = await Promise.all([
             detector.getSettings?.().catch(() => [] as Setting[]) ?? [],
@@ -1362,7 +1363,11 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
                 const timeout = parseLongPollTimeoutMs(url.searchParams.get('timeout'));
                 jsonReply(response, 200, await this.waitForEvents(after, timeout)); return;
             }
-            if (method === 'GET' && route === 'review') { jsonReply(response, 200, { items: this.db.listReview() }); return; }
+            if (method === 'GET' && route === 'review') {
+                const scope = url.searchParams.get('scope');
+                if (scope !== null && scope !== 'camera_alerts') throw Object.assign(new Error("scope must be camera_alerts"), { status: 400 });
+                jsonReply(response, 200, { items: this.db.listReview(scope ? { cameraId: url.searchParams.get('camera_id') || undefined } : undefined) }); return;
+            }
             if (method === 'GET' && route === 'species') { jsonReply(response, 200, this.db.speciesIndex(parseSpeciesPeriod(url.searchParams.get('period')))); return; }
             if (method === 'GET' && route === 'highlights') {
                 jsonReply(response, 200, this.db.highlights(parseSpeciesPeriod(url.searchParams.get('period')), parseHighlightKind(url.searchParams.get('kind')))); return;

@@ -28,6 +28,14 @@ export interface ModelCall { model: string; label: string; species: string; scor
 export type SeenAlertReason = 'allowed' | 'muted' | 'camera_off' | 'unnamed';
 export interface SeenAlert { allowed: boolean; reason: SeenAlertReason }
 
+// A person's current verdict on a visit, from its status and species. A confirmed or corrected visit whose species is a sentinel (a bad old
+// confirmation) and a learned `not_animal` (the model's own guess) are not verdicts.
+const VERDICT_SQL = `(CASE WHEN status IN ('confirmed','corrected') AND species NOT IN ('not_animal','unknown') THEN 'animal'
+    WHEN status='not_animal' THEN 'not_animal' WHEN status='unknown' THEN 'unknown' ELSE 'none' END)`;
+const ALERT_REVIEW_WINDOW_MS = 60 * 86_400_000;
+const ALERT_REVIEW_LIMIT = 20;
+export interface AlertReviewStats { days: number; allowed: number; held: number; reviewedAllowed: number; notAnimalAllowed: number; unknownAllowed: number; confirmedHeld: number }
+
 export interface Visit {
     id: string;
     camera: { id: string; name: string };
@@ -1051,8 +1059,42 @@ export class KestrelStore {
         return rows.map(row => row.species);
     }
 
-    listReview(): Visit[] {
-        return (this.db.prepare("SELECT * FROM visits WHERE review_flag=1 OR status='unknown' OR (status='learned' AND species='not_animal') ORDER BY started_at DESC LIMIT 50").all() as unknown as RawVisit[]).map(row => this.decodeVisit(row));
+    // The existing review list, or (scope `camera_alerts`) the newest seen visits nobody has judged yet, allowed and held alike, that still have a
+    // picture and are recent enough to be worth judging. A judgement is the visit's current status and species, never the number of correction rows.
+    listReview(scope?: { cameraId?: string; now?: number }): Visit[] {
+        if (!scope) {
+            return (this.db.prepare("SELECT * FROM visits WHERE review_flag=1 OR status='unknown' OR (status='learned' AND species='not_animal') ORDER BY started_at DESC LIMIT 50").all() as unknown as RawVisit[]).map(row => this.decodeVisit(row));
+        }
+        const since = (scope.now ?? Date.now()) - ALERT_REVIEW_WINDOW_MS;
+        const params: (string | number)[] = [since];
+        let camera = '';
+        if (scope.cameraId) { camera = 'AND camera_id=?'; params.push(scope.cameraId); }
+        const rows = this.db.prepare(`SELECT * FROM visits WHERE kind='seen' AND started_at>=? ${camera}
+            AND (crop_file IS NOT NULL OR snapshot_file IS NOT NULL) AND ${VERDICT_SQL}='none'
+            ORDER BY started_at DESC,id DESC LIMIT ${ALERT_REVIEW_LIMIT}`).all(...params) as unknown as RawVisit[];
+        return rows.map(row => this.decodeVisit(row));
+    }
+
+    // What reviewers found among one camera's alerts since `since`. Only visits that carry `seenAlert` count. `reviewedAllowed` is the definite
+    // verdicts (animal or not) on allowed visits; unknown is counted apart and is not in it. These are reviewed samples, not a rate over all visits.
+    alertReviewStats(cameraId: string, since: number): AlertReviewStats {
+        const rows = this.db.prepare(`SELECT json_extract(data,'$.seenAlert.allowed') AS allowed, ${VERDICT_SQL} AS verdict, COUNT(*) AS count
+            FROM visits WHERE kind='seen' AND camera_id=? AND started_at>=? AND json_extract(data,'$.seenAlert.allowed') IS NOT NULL
+            GROUP BY allowed, verdict`).all(cameraId, since) as { allowed: number; verdict: string; count: number }[];
+        const stats: AlertReviewStats = { days: Math.round((Date.now() - since) / 86_400_000), allowed: 0, held: 0, reviewedAllowed: 0, notAnimalAllowed: 0, unknownAllowed: 0, confirmedHeld: 0 };
+        for (const row of rows) {
+            const count = Number(row.count);
+            if (row.allowed) {
+                stats.allowed += count;
+                if (row.verdict === 'animal') stats.reviewedAllowed += count;
+                else if (row.verdict === 'not_animal') { stats.reviewedAllowed += count; stats.notAnimalAllowed += count; }
+                else if (row.verdict === 'unknown') stats.unknownAllowed += count;
+            } else {
+                stats.held += count;
+                if (row.verdict === 'animal') stats.confirmedHeld += count;
+            }
+        }
+        return stats;
     }
 
     listPendingClips(before: number, limit = 100): RawVisit[] {

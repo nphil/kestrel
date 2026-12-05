@@ -6,6 +6,7 @@ import { LitElement, html, nothing, type PropertyValues, type TemplateResult } f
 import { keyed } from "lit/directives/keyed.js";
 import { repeat } from "lit/directives/repeat.js";
 import { api, asVisit, cameraArray, cameraPicture, extractLabels, isNotFound, loadPhotoCredit, routePath, routeView, speciesArray, speciesFromLocation, speciesPhoto, speciesPicture, speciesRecord, speciesReferencePhoto, visitAudio, visitAudioOriginal, visitClip, visitIdFromLocation, visitPage, visitSnapshot } from "../api.ts";
+import { alertSummary } from "../alert-review.ts";
 import { ago, clamp, dateTime, formatBytes, formatMiB, sentence, timestamp, when } from "../format.ts";
 import { RETRY_MS, isSigned, signatureRejected, signedLinkExpired } from "../recovery.ts";
 import { PANEL_CSS } from "../styles/panel.ts";
@@ -20,6 +21,7 @@ import { PERIODS, PERIOD_LABEL, asPeriod, speciesKey, type SpeciesPeriod } from 
 import { emptyWildlife, filterCounts, inPeriod, lastActivity, matchesFilter, recentSighting, rememberFilter, rememberPeriod, rememberedFilter, rememberedPeriod, tileEvidence, type SpeciesFilter } from "../wildlife.ts";
 import "../ui/live-picture.ts";
 import "./kestrel-alternatives.ts";
+import "./kestrel-alert-review.ts";
 import "./kestrel-keep-recording.ts";
 import "./kestrel-live-player.ts";
 import "./kestrel-recording-extras.ts";
@@ -30,6 +32,7 @@ import { forgetSheetCache, forgetVisit } from "./kestrel-species-sheet.ts";
 import { forgetReferenceCache } from "./kestrel-reference-sound.ts";
 import type { KestrelLivePlayer } from "./kestrel-live-player.ts";
 import type { KestrelSpeciesSheet } from "./kestrel-species-sheet.ts";
+import type { KestrelAlertReview } from "./kestrel-alert-review.ts";
 import type { KestrelSettingsSheet } from "./kestrel-settings-sheet.ts";
 
 /** Views that stay in the page once shown, hidden while away, so coming back costs a repaint, not a rebuild. */
@@ -91,6 +94,8 @@ export class KestrelCameras extends LitElement {
     _labels: { state: true },
     _pickerOpen: { state: true },
     _pickerMounted: { state: true },
+    _alertReview: { state: true },
+    _reviewPicking: { state: true },
     _search: { state: true },
     _saving: { state: true },
     _progress: { state: true },
@@ -142,6 +147,10 @@ export class KestrelCameras extends LitElement {
   declare _labels: string[];
   declare _pickerOpen: boolean;
   declare _pickerMounted: boolean;
+  /** The camera-alert review screen: open or not, and for which camera (null = all). */
+  declare _alertReview: { cameraId: string | null } | null;
+  /** The alert-review visit the species picker was opened for. */
+  declare _reviewPicking: Visit | null;
   declare _search: string;
   declare _saving: boolean;
   declare _progress: number;
@@ -230,6 +239,8 @@ export class KestrelCameras extends LitElement {
     this._labels = [];
     this._pickerOpen = false;
     this._pickerMounted = false;
+    this._alertReview = null;
+    this._reviewPicking = null;
     this._search = "";
     this._saving = false;
     this._progress = 0;
@@ -959,7 +970,21 @@ export class KestrelCameras extends LitElement {
   /** A press on a box drawn over the clip asks the same question as "Wrong?": what was it? Nothing while a correction is being saved, as the button is. */
   private _onBoxTap = (): void => { if (!this._saving) this._openWrongPicker(); };
 
-  private _onPickerClose = (): void => { this._pickerOpen = false; this._search = ""; };
+  private _onPickerClose = (): void => { this._pickerOpen = false; this._search = ""; this._reviewPicking = null; };
+
+  /** "Change species" in the alert review opens the same picker; its answer goes back to the review card, not to the visit page. */
+  private _onReviewChange = (event: Event): void => {
+    this._reviewPicking = (event as CustomEvent<{ visit: Visit }>).detail.visit;
+    this._openWrongPicker();
+  };
+
+  private _pickSpecies(species: string): void {
+    const target = this._reviewPicking;
+    if (!target) { void this._correctVisit(species); return; }
+    this._pickerOpen = false;
+    this._reviewPicking = null;
+    this.renderRoot.querySelector<KestrelAlertReview>("kestrel-alert-review")?.pick(target.id, species);
+  }
 
   private _openHelp(): void { this._helpMounted = true; this._helpOpen = true; }
   private _onHelpClose = (): void => { this._helpOpen = false; };
@@ -1350,6 +1375,7 @@ export class KestrelCameras extends LitElement {
     return html`<section class="insights-view">
       <h2 class="sr-only">AI check-up</h2>
       <div class="toolbar"><p class="muted">A quick look at the wildlife system's health.</p><kestrel-lu-button kind="quiet" icon-only icon="mdi:refresh" label="Refresh check-up" @click=${() => this._loadForView()}></kestrel-lu-button></div>
+      ${this._renderAlertReview(health)}
       <section class="review-section sheet">
         <div class="card-head"><div><h3>Needs a look</h3><p class="muted">Visits that may need a correction.</p></div><kestrel-lu-chip kind=${this._review.length ? "info" : "neutral"} label=${`${this._review.length} to review`}></kestrel-lu-chip></div>
         ${this._review.length
@@ -1366,6 +1392,23 @@ export class KestrelCameras extends LitElement {
         <article class="health-tile tile"><div class="health-title"><ha-icon .icon=${"mdi:microphone"}></ha-icon><span>BirdNET sound detector</span></div><strong class=${health?.birdnet ? (health.birdnet.online ? "healthy" : "unhealthy") : ""}>${health?.birdnet ? (health.birdnet.online ? "Online" : "Offline") : "Not set up yet"}</strong><p>${health?.birdnet?.lastHeardAt ? `Last heard ${ago(health.birdnet.lastHeardAt)}` : "No recent sound detections"}</p>${health?.birdnetLink ? html`<kestrel-lu-button kind="quiet" label="Open in BirdNET-Go" href=${health.birdnetLink} target="_blank"></kestrel-lu-button>` : nothing}</article>
       </kestrel-lu-grid>
       <section class="noisy-section sheet"><div class="card-head"><div><h3>Quiet camera checks</h3><p class="muted">Checks with no animal detection today.</p></div></div>${noisy.length ? html`<ul class="simple-list">${noisy.map((camera) => html`<li><span>${this._cameraName(camera.id)}</span><strong>${camera.emptyChecksToday} of ${camera.checksToday} checks</strong></li>`)}</ul>` : html`<p class="empty-inline">No empty checks reported today.</p>`}</section>
+    </section>`;
+  }
+
+  /** Camera alerts: what Kestrel allowed and held in the last 30 days and what reviewers found (reviewed samples, not a rate over every visit),
+   * and the review screen itself. Older servers send no `alerts`: only the review button then shows. */
+  private _renderAlertReview(health: Health | null) {
+    if (this._alertReview) {
+      return html`<kestrel-alert-review .hass=${this._hass} .cameraId=${this._alertReview.cameraId} ?paused=${this._pickerOpen}
+        @toast=${(event: Event) => this._say((event as CustomEvent<ToastOptions>).detail)} @change-species=${this._onReviewChange} @open-visit=${this._onOpenVisit} @warm-visit=${this._onWarmVisit}
+        @saved=${() => void this._loadHealth()} @close=${() => { this._alertReview = null; void this._loadHealth(); }}></kestrel-alert-review>`;
+    }
+    const rows = (health?.cameras ?? []).map((camera) => ({ camera, summary: alertSummary(camera.alerts) })).filter((row) => row.summary);
+    return html`<section class="review-section sheet">
+      <div class="card-head"><div><h3>Camera alerts</h3><p class="muted">${rows.length ? "The last 30 days. Counts are reviewed samples, not a rate over every visit." : "Say whether recent camera visits were really animals."}</p></div>
+        <kestrel-lu-button kind="primary" icon="mdi:cards-outline" label="Review camera alerts" @click=${() => { this._alertReview = { cameraId: null }; }}></kestrel-lu-button></div>
+      ${rows.length ? html`<ul class="simple-list alert-list">${rows.map(({ camera, summary }) => html`<li><div class="alert-copy"><strong>${this._cameraName(camera.id)}</strong><span>${summary?.totals}</span><span>${summary?.reviewed}${summary?.unknown ? ` · ${summary.unknown}` : ""}</span>${summary?.held ? html`<span>${summary.held}</span>` : nothing}</div>
+        <kestrel-lu-button kind="quiet" label="Review" @click=${() => { this._alertReview = { cameraId: String(camera.id) }; }}></kestrel-lu-button></li>`)}</ul>` : nothing}
     </section>`;
   }
 
@@ -1499,8 +1542,8 @@ export class KestrelCameras extends LitElement {
   private _renderPickerSheet() {
     if (!this._pickerMounted) return nothing;
     return html`<kestrel-lu-sheet .open=${this._pickerOpen} .history=${this._isPanel} engine="native" layer="wrong-picker" heading="What was it?" subheading="Choose a better match or search the species list." @lu-close=${this._onPickerClose}>
-      ${this._visit ? this._renderPickerBody(this._visit) : nothing}
-      <div slot="footer" class="special-choices"><kestrel-lu-button kind="secondary" label="Not an animal" @click=${() => this._correctVisit("not_animal")}></kestrel-lu-button><kestrel-lu-button kind="secondary" label="Can't tell" @click=${() => this._correctVisit("unknown")}></kestrel-lu-button></div>
+      ${this._reviewPicking ?? this._visit ? this._renderPickerBody((this._reviewPicking ?? this._visit) as Visit) : nothing}
+      <div slot="footer" class="special-choices"><kestrel-lu-button kind="secondary" label="Not an animal" @click=${() => this._pickSpecies("not_animal")}></kestrel-lu-button><kestrel-lu-button kind="secondary" label="Can't tell" @click=${() => this._pickSpecies("unknown")}></kestrel-lu-button></div>
     </kestrel-lu-sheet>`;
   }
 
@@ -1534,7 +1577,7 @@ export class KestrelCameras extends LitElement {
     const candidates = (query ? rows.filter((row) => row.name.toLowerCase().includes(query)) : rows).slice(0, 16);
     return html`<input class="species-search" type="search" autofocus placeholder="Search species" aria-label="Search species" .value=${this._search} @input=${(event: Event) => { this._search = (event.currentTarget as HTMLInputElement).value; }}>
       ${showAlternatives ? html`<kestrel-alternatives .hass=${this._hass} .alternatives=${alternatives} ?disabled=${this._saving} @pick=${this._onPickAlternative}></kestrel-alternatives>` : nothing}
-      ${candidates.map((row) => html`<kestrel-lu-row interactive chevron .heading=${row.name} .detail=${row.reason ?? ""} @click=${() => this._correctVisit(row.name)}></kestrel-lu-row>`)}
+      ${candidates.map((row) => html`<kestrel-lu-row interactive chevron .heading=${row.name} .detail=${row.reason ?? ""} @click=${() => this._pickSpecies(row.name)}></kestrel-lu-row>`)}
       ${candidates.length === 0 ? html`<kestrel-lu-state kind="empty" compact message="No matching species."></kestrel-lu-state>` : nothing}`;
   }
 

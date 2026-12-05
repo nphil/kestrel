@@ -19,7 +19,7 @@ export const api = {
   correct: (hass: HomeAssistant, visitId: string, species: string) => callWS<unknown>(hass, "kestrel/visit/correct", { visit_id: visitId, species }),
   confirm: (hass: HomeAssistant, visitId: string, alsoHeard = false) => callWS<unknown>(hass, "kestrel/visit/confirm", { visit_id: visitId, ...(alsoHeard ? { also_heard: true } : {}) }),
   undo: (hass: HomeAssistant, visitId: string) => callWS<unknown>(hass, "kestrel/visit/undo", { visit_id: visitId }),
-  review: (hass: HomeAssistant) => callWS<VisitPage | Visit[]>(hass, "kestrel/review"),
+  review: (hass: HomeAssistant, alerts?: { cameraId?: string | null }) => callWS<VisitPage | Visit[]>(hass, "kestrel/review", alerts ? { scope: "camera_alerts", ...(alerts.cameraId ? { camera_id: alerts.cameraId } : {}) } : {}),
   /** `period` narrows the list (and its counts) to a stretch of time; without one, or with "all", the answer is the whole list as it always was. */
   species: (hass: HomeAssistant, period?: SpeciesPeriod) => callWS<Species[] | { items: Species[] }>(hass, "kestrel/species", period && period !== "all" ? { period } : {}),
   speciesDetail: (hass: HomeAssistant, name: string) => callWS<SpeciesDetail | Species>(hass, "kestrel/species/detail", { species: name }),
@@ -152,6 +152,10 @@ export function mediaUrl(value: string | null | undefined): string | null {
 
 export function visitSnapshot(visit: Visit): string | null {
   return mediaUrl(visit.snapshot);
+}
+
+export function visitCrop(visit: Visit): string | null {
+  return mediaUrl(visit.crop);
 }
 
 export function visitClip(visit: Visit): string | null {
