@@ -73,7 +73,7 @@ export interface ModelCall {
 }
 
 /** The camera alert decision Kestrel made when a new camera visit was created; absent on older visits and on heard ones. */
-export interface SeenAlert { allowed: boolean; reason: "allowed" | "muted" | "camera_off" | "unnamed" }
+export interface SeenAlert { allowed: boolean; reason: "allowed" | "muted" | "camera_off" | "unnamed" | "checker" }
 
 export interface Visit {
   id: string;
@@ -92,6 +92,8 @@ export interface Visit {
   firstEver: boolean;
   muted: boolean;
   seenAlert?: SeenAlert;
+  /** A camera visit's picture revision: it moves on whenever a better detection replaces the photo. An answer names the revision it was given about, so it is not taken for a picture the person never saw. Absent from an older plugin and on heard visits. */
+  cropRevision?: number;
   audio?: string | null;
   /** The untouched recording, when `audio` is a cleaned preview of it. */
   audioOriginal?: string | null;
@@ -165,10 +167,24 @@ export interface PhotoCredit { source: string; credit: string; licence: string; 
 /** One camera's alerts over the last `days` days. `reviewedAllowed` counts definite verdicts (animal or not) on allowed visits; unknown is apart. Reviewed samples, not a rate over all visits. */
 export interface AlertReviewStats { days: number; allowed: number; held: number; reviewedAllowed: number; notAnimalAllowed: number; unknownAllowed: number; confirmedHeld: number }
 
+/** What one camera's alert checker is doing: learning from answers, testing itself on new alerts, or holding back what looks like a false alarm. */
+export type SeenCheckerMode = "auto" | "off";
+export interface CheckerSummary {
+  mode: SeenCheckerMode;
+  state: "off" | "learning" | "trial" | "active";
+  /** Answers it can learn from on this camera, and how many of each kind it needs before it tests itself. */
+  learning: { real: number; notAnimal: number; need: number };
+  trial?: { startedAt: number; real: number; notAnimal: number; dates: number; held: number; needReal: number; needNotAnimal: number; needDates: number };
+  activeSince?: number;
+  passedOn?: { real: number; notAnimal: number; dates: number; held: number };
+  droppedBack?: { at: number; reason: "real_miss" };
+  lastTrialEnded?: { at: number; reason: "real_miss" | "expired" };
+}
+
 export interface Health {
   detector: { name: string; provider: string; avgMs: number | null; checksToday: number };
   gpu: { usedMiB: number; totalMiB: number; util: number };
-  cameras: Array<{ id: string | number; checksToday: number; emptyChecksToday: number; visitsToday: number; /** Absent from a plugin that predates the alert review. */ alerts?: AlertReviewStats }>;
+  cameras: Array<{ id: string | number; checksToday: number; emptyChecksToday: number; visitsToday: number; /** Absent from a plugin that predates the alert review. */ alerts?: AlertReviewStats; /** Absent from a plugin that predates the alert checker. */ checker?: CheckerSummary }>;
   storage: { dbMB: number; mediaMB: number; budgetMB: number };
   /** The camera clips Kestrel keeps for people. They live on the NAS, outside the working space that `storage` measures, and nothing deletes them by itself. */
   clips?: { stored: { count: number; bytes: number } };
@@ -185,6 +201,8 @@ export interface Settings {
   heardNotify: "new_only" | "never";
   /** Per camera id; absent from a plugin that predates the setting. */
   seenAlertModes?: Record<string, SeenAlertMode>;
+  /** Per camera id (a camera with no entry is "auto"); absent from a plugin that predates the alert checker. */
+  seenCheckerModes?: Record<string, SeenCheckerMode>;
 }
 
 /** BirdNET-Go's local species filter: how strict it is, and how many species that lets through where the microphone is. */
@@ -306,7 +324,7 @@ export interface HomeAssistant extends LuHomeAssistant {
 export interface KestrelCardConfig { type?: string; view?: "live" | "visit" | "wildlife" | "insights"; }
 export interface KestrelPush {
   type?: "event";
-  event?: { type: "visit_new" | "visit_updated" | "visit_deleted" | "camera"; data: unknown };
+  event?: { type: "visit_new" | "visit_updated" | "visit_deleted" | "camera" | "checker"; data: unknown };
 }
 export interface VisitQuery {
   camera?: string;

@@ -232,19 +232,23 @@ async def ws_visit(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         vol.Required("type"): "kestrel/visit/correct",
         vol.Required("visit_id"): str,
         vol.Required("species"): str,
+        vol.Optional("crop_revision"): vol.All(int, vol.Range(min=0)),
     }
 )
 @websocket_api.async_response
 async def ws_visit_correct(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
 ) -> None:
+    body: dict[str, Any] = {"species": msg["species"]}
+    if "crop_revision" in msg:
+        body["cropRevision"] = msg["crop_revision"]
     await _async_api_call(
         hass,
         connection,
         msg,
         "POST",
         f"visits/{quote(msg['visit_id'], safe='')}/correct",
-        body={"species": msg["species"]},
+        body=body,
         on_result=birdnet_review.review_hook(hass, connection, "correct", msg["species"]),
     )
 
@@ -254,20 +258,26 @@ async def ws_visit_correct(
         vol.Required("type"): "kestrel/visit/confirm",
         vol.Required("visit_id"): str,
         vol.Optional("also_heard", default=False): bool,
+        vol.Optional("crop_revision"): vol.All(int, vol.Range(min=0)),
     }
 )
 @websocket_api.async_response
 async def ws_visit_confirm(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
 ) -> None:
-    body = {"also_heard": True} if msg.get("also_heard") else None
+    # `crop_revision` is the picture revision the person looked at: the plugin refuses an answer given about a picture that has since been replaced.
+    body: dict[str, Any] = {}
+    if msg.get("also_heard"):
+        body["also_heard"] = True
+    if "crop_revision" in msg:
+        body["cropRevision"] = msg["crop_revision"]
     await _async_api_call(
         hass,
         connection,
         msg,
         "POST",
         f"visits/{quote(msg['visit_id'], safe='')}/confirm",
-        body=body,
+        body=body or None,
         on_result=birdnet_review.review_hook(hass, connection, "confirm"),
     )
 

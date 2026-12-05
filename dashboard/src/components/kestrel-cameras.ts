@@ -5,8 +5,8 @@ import {
 import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { repeat } from "lit/directives/repeat.js";
-import { api, asVisit, cameraArray, cameraPicture, extractLabels, isNotFound, loadPhotoCredit, routePath, routeView, speciesArray, speciesFromLocation, speciesPhoto, speciesPicture, speciesRecord, speciesReferencePhoto, visitAudio, visitAudioOriginal, visitClip, visitIdFromLocation, visitPage, visitSnapshot } from "../api.ts";
-import { alertSummary } from "../alert-review.ts";
+import { api, asVisit, cameraArray, cameraPicture, extractLabels, isNotFound, isStalePicture, loadPhotoCredit, routePath, routeView, speciesArray, speciesFromLocation, speciesPhoto, speciesPicture, speciesRecord, speciesReferencePhoto, visitAudio, visitAudioOriginal, visitClip, visitIdFromLocation, visitPage, visitSnapshot } from "../api.ts";
+import { alertSummary, checkerSummary } from "../alert-review.ts";
 import { ago, clamp, dateTime, formatBytes, formatMiB, sentence, timestamp, when } from "../format.ts";
 import { RETRY_MS, isSigned, signatureRejected, signedLinkExpired } from "../recovery.ts";
 import { PANEL_CSS } from "../styles/panel.ts";
@@ -1002,13 +1002,16 @@ export class KestrelCameras extends LitElement {
     this._saving = true;
     this._say({ message: species === "not_animal" ? "Marked as not an animal" : species === "unknown" ? "Marked as unsure" : `Changed to ${species}`, kind: "success", actionLabel: "Undo", onAction: () => void this._undoAction(), durationMs: 10_000 });
     try {
-      const response = await api.correct(this._hass, current.id, species);
+      const response = await api.correct(this._hass, current.id, species, current.cropRevision);
       const updated = asVisit(response);
       if (updated && this.isConnected && this._visitId === current.id) this._visit = keepTrack(this._visit, updated);
-    } catch {
+    } catch (error) {
       if (this.isConnected && this._visitId === current.id) this._visit = before;
       this._pendingUndo = null;
-      this._say({ message: "The correction wasn't saved. Try again.", kind: "error", durationMs: 5000 });
+      if (isStalePicture(error)) {
+        void this._loadVisit(current.id);
+        this._say({ message: "The picture changed while you were answering. It was refreshed, so look and answer again.", kind: "error", durationMs: 6000 });
+      } else this._say({ message: "The correction wasn't saved. Try again.", kind: "error", durationMs: 5000 });
     } finally { this._saving = false; }
   }
 
@@ -1022,14 +1025,17 @@ export class KestrelCameras extends LitElement {
     this._saving = true;
     this._say({ message: alsoHeard ? "Heard visit confirmed" : "Visit confirmed", kind: "success", actionLabel: "Undo", onAction: () => void this._undoAction(), durationMs: 10_000 });
     try {
-      const response = await api.confirm(this._hass, visitId, alsoHeard);
+      const response = await api.confirm(this._hass, visitId, alsoHeard, current?.id === visitId ? current.cropRevision : undefined);
       const updated = asVisit(response);
       if (updated && this.isConnected && this._visitId === visitId) this._visit = keepTrack(this._visit, updated);
-    } catch {
+    } catch (error) {
       if (before && this.isConnected && this._visitId === visitId) this._visit = before;
       if (alsoHeard) this._heardConfirmed = false;
       this._pendingUndo = null;
-      this._say({ message: "The confirmation wasn't saved. Try again.", kind: "error", durationMs: 5000 });
+      if (isStalePicture(error)) {
+        void this._loadVisit(visitId);
+        this._say({ message: "The picture changed while you were answering. It was refreshed, so look and answer again.", kind: "error", durationMs: 6000 });
+      } else this._say({ message: "The confirmation wasn't saved. Try again.", kind: "error", durationMs: 5000 });
     } finally { this._saving = false; }
   }
 
@@ -1403,11 +1409,11 @@ export class KestrelCameras extends LitElement {
         @toast=${(event: Event) => this._say((event as CustomEvent<ToastOptions>).detail)} @change-species=${this._onReviewChange} @open-visit=${this._onOpenVisit} @warm-visit=${this._onWarmVisit}
         @saved=${() => void this._loadHealth()} @close=${() => { this._alertReview = null; void this._loadHealth(); }}></kestrel-alert-review>`;
     }
-    const rows = (health?.cameras ?? []).map((camera) => ({ camera, summary: alertSummary(camera.alerts) })).filter((row) => row.summary);
+    const rows = (health?.cameras ?? []).map((camera) => ({ camera, summary: alertSummary(camera.alerts), checker: checkerSummary(camera.checker) })).filter((row) => row.summary || (row.checker && row.checker.state !== "off"));
     return html`<section class="review-section sheet">
       <div class="card-head"><div><h3>Camera alerts</h3><p class="muted">${rows.length ? "The last 30 days. Counts are reviewed samples, not a rate over every visit." : "Say whether recent camera visits were really animals."}</p></div>
         <kestrel-lu-button kind="primary" icon="mdi:cards-outline" label="Review camera alerts" @click=${() => { this._alertReview = { cameraId: null }; }}></kestrel-lu-button></div>
-      ${rows.length ? html`<ul class="simple-list alert-list">${rows.map(({ camera, summary }) => html`<li><div class="alert-copy"><strong>${this._cameraName(camera.id)}</strong><span>${summary?.totals}</span><span>${summary?.reviewed}${summary?.unknown ? ` · ${summary.unknown}` : ""}</span>${summary?.held ? html`<span>${summary.held}</span>` : nothing}</div>
+      ${rows.length ? html`<ul class="simple-list alert-list">${rows.map(({ camera, summary, checker }) => html`<li><div class="alert-copy"><strong>${this._cameraName(camera.id)}</strong>${summary ? html`<span>${summary.totals}</span><span>${summary.reviewed}${summary.unknown ? ` · ${summary.unknown}` : ""}</span>${summary.held ? html`<span>${summary.held}</span>` : nothing}` : nothing}${checker ? html`<span class="checker" data-state=${checker.state}><strong>${checker.title}.</strong> ${checker.detail}</span>` : nothing}</div>
         <kestrel-lu-button kind="quiet" label="Review" @click=${() => { this._alertReview = { cameraId: String(camera.id) }; }}></kestrel-lu-button></li>`)}</ul>` : nothing}
     </section>`;
   }

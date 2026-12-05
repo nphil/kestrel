@@ -19,6 +19,9 @@ export function sameMedia(a: string | null | undefined, b: string | null | undef
  * links kept here are dead and the next response must be taken as it comes. */
 export function forgetStableUrls(): void { known.clear(); }
 
+/** Forgets the kept link of one picture (a response's link, whatever its signature), so the next response's link is the one used. */
+export function forgetStableUrl(url: string | null | undefined): void { if (url) known.delete(pathOf(url)); }
+
 /** A signed link kept from an earlier response, to ask the server about: one that is cheap to fetch (a picture of a species or
  * a visit), never a clip, a recording or a live picture. */
 export function keptLink(): string | null {

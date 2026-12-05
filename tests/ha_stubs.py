@@ -22,6 +22,7 @@ import voluptuous as vol
 INTEGRATION = Path(__file__).resolve().parents[1] / "custom_components" / "kestrel"
 DISK: dict[str, object] = {}  # stands in for Home Assistant's .storage directory
 NOTIFICATIONS: list[dict] = []  # what the integration put in Home Assistant's notification list
+DISMISSED: list[str] = []  # the notification ids it took out of that list again
 
 
 def _module(name: str, **attrs: object) -> types.ModuleType:
@@ -220,11 +221,15 @@ class KestrelApiError(Exception):
     def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
-        self.code = "invalid_auth" if status == 401 else "not_found" if status == 404 else "api_error"
+        self.code = "invalid_auth" if status == 401 else "not_found" if status == 404 else "conflict" if status == 409 else "api_error"
 
 
 def _notify(hass: HomeAssistant, message: str, title: str | None = None, notification_id: str | None = None) -> None:
     NOTIFICATIONS.append({"message": message, "title": title, "notification_id": notification_id})
+
+
+def _dismiss(hass: HomeAssistant, notification_id: str) -> None:
+    DISMISSED.append(notification_id)
 
 
 def async_dispatcher_connect(hass: HomeAssistant, signal: str, target: object) -> object:
@@ -310,7 +315,9 @@ def _install_stubs() -> None:
         TextSelectorType=_TextSelectorType,
     )
     components = _module("homeassistant.components")
-    components.persistent_notification = _module("homeassistant.components.persistent_notification", async_create=_notify)
+    components.persistent_notification = _module(
+        "homeassistant.components.persistent_notification", async_create=_notify, async_dismiss=_dismiss
+    )
     _module("homeassistant.components.event", EventEntity=EventEntity)
     _module(
         "homeassistant.components.websocket_api",

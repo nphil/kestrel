@@ -17,7 +17,13 @@ class KestrelApiError(HomeAssistantError):
         super().__init__(message)
         self.status = status
         self.code = (
-            "invalid_auth" if status == 401 else "not_found" if status == 404 else "api_error"
+            "invalid_auth"
+            if status == 401
+            else "not_found"
+            if status == 404
+            else "conflict"  # the plugin refused it because the thing changed meanwhile (for an answer: the picture was replaced)
+            if status == 409
+            else "api_error"
         )
 
 

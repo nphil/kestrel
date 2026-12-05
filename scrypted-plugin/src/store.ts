@@ -25,7 +25,7 @@ export type TierWhy = 'strong' | 'repeated' | 'models_agree' | 'models_disagree'
 export interface ModelCall { model: string; label: string; species: string; score: number | null; role: 'named' | 'agree' | 'other' }
 
 // The camera alert decision, made once when a new seen visit is created and never re-derived afterwards.
-export type SeenAlertReason = 'allowed' | 'muted' | 'camera_off' | 'unnamed';
+export type SeenAlertReason = 'allowed' | 'muted' | 'camera_off' | 'unnamed' | 'checker';
 export interface SeenAlert { allowed: boolean; reason: SeenAlertReason }
 
 // A person's current verdict on a visit, from its status and species. A confirmed or corrected visit whose species is a sentinel (a bad old
@@ -34,7 +34,27 @@ const VERDICT_SQL = `(CASE WHEN status IN ('confirmed','corrected') AND species 
     WHEN status='not_animal' THEN 'not_animal' WHEN status='unknown' THEN 'unknown' ELSE 'none' END)`;
 const ALERT_REVIEW_WINDOW_MS = 60 * 86_400_000;
 const ALERT_REVIEW_LIMIT = 20;
+// The labelled pictures a model may learn from (see checkerExamples): the shared FROM/WHERE. Binds: version, camera id, oldest start time.
+const CHECKER_EXAMPLE_FROM = `FROM visits v
+    JOIN visit_vectors vv ON vv.visit_id=v.id AND vv.version=? AND vv.crop_revision=v.crop_revision
+    JOIN corrections c ON c.id=(SELECT MAX(id) FROM corrections WHERE visit_id=v.id)
+    WHERE v.camera_id=? AND v.kind='seen' AND v.crop_file IS NOT NULL AND v.crop_pending=0 AND v.started_at>=?
+      AND ${VERDICT_SQL} IN ('animal','not_animal')
+      AND (c.crop_revision=v.crop_revision OR (c.crop_revision IS NULL AND v.crop_revision=0))`;
 export interface AlertReviewStats { days: number; allowed: number; held: number; reviewedAllowed: number; notAnimalAllowed: number; unknownAllowed: number; confirmedHeld: number }
+
+// The camera alert checker's records (alert-checker.ts decides what they mean). A vector is the local CLIP embedding of one crop, kept per visit and
+// embedding version for CHECKER_WINDOW_MS; a result is what one frozen model said about one new visit when it was saved.
+export const CHECKER_WINDOW_MS = 90 * 86_400_000;
+// A verdict saved by a caller that did not say which picture it looked at; the history keeps it, training and the activation check never use it.
+// (A verdict from before pictures had revisions has no revision at all: NULL.)
+export const UNBOUND_REVISION = -1;
+export type CheckerOutcome = 'scored' | 'no_vector' | 'unchecked' | 'changed_photo';
+export interface CheckerResultRow { visitId: string; modelId: string; cameraId: string; outcome: CheckerOutcome; score: number | null; held: boolean; cropRevision: number; at: number }
+export interface CheckerCameraRow { cameraId: string; dirtyRevision: number; processedRevision: number; dirtyAt: number; state: string }
+export interface CheckerExampleRow { id: string; at: number; real: boolean; vector: Uint8Array }
+export interface CheckerBackfillRow { visitId: string; cameraId: string; cropFile: string; revision: number; correctionId: number; from: string; to: string; speciesVerdict: boolean; needsVector: boolean; needsEmbedding: boolean }
+export interface CheckerTrialSample { visitId: string; at: number; real: boolean; held: boolean }
 
 export interface Visit {
     id: string;
@@ -58,6 +78,9 @@ export interface Visit {
     notify: boolean;
     // Set only on seen visits created after per-camera alert modes existed; `notify` of such a visit always equals `seenAlert.allowed`.
     seenAlert?: SeenAlert;
+    // Which picture of a seen visit this is: starts at 0 and goes up each time a better detection replaces the saved photo in place. A person's answer
+    // is bound to the revision they looked at, and a picture's vector only ever stands for the revision it was made from.
+    cropRevision?: number;
     review?: boolean;
     // Heard visits recorded since the confidence layer (heard.ts); absent on older ones and on seen visits.
     tier?: Tier;
@@ -120,6 +143,8 @@ export interface SeenMergeUpdate {
     detectionLabel: string | null;
     // Whether the (new) species is muted; used only when the species changed.
     muted: boolean;
+    // The merge brings a better photo that the caller is about to write over the saved one: the picture's revision moves on first (see beginCropReplacement).
+    replaceMedia?: boolean;
 }
 
 export interface VisitFilters {
@@ -133,7 +158,7 @@ export interface VisitFilters {
 
 export interface EventItem {
     seq: number;
-    type: 'visit_new' | 'visit_updated' | 'visit_deleted' | 'camera';
+    type: 'visit_new' | 'visit_updated' | 'visit_deleted' | 'camera' | 'checker';
     data: unknown;
 }
 export interface EventsResponse {
@@ -208,6 +233,8 @@ interface RawVisit {
     last_change_at: number | null;
     undo_data: string | null;
     last_correction_id: number | null;
+    crop_revision: number;
+    crop_pending: number;
     tier: Tier | null;
     updated_at: number;
 }
@@ -430,6 +457,7 @@ export class KestrelStore {
     private readonly dbPath: string;
     private readonly recordDetectorCheckStatement: StatementSync;
     private readonly recordBirdnetIgnoredStatement: StatementSync;
+    private transactionOpen = false;
 
     // Told the ids of visit rows right after they are removed (one call per removal, never with an
     // empty list). main.ts turns it into `visit_deleted` events so open dashboards drop them. It
@@ -563,6 +591,35 @@ export class KestrelStore {
                 PRIMARY KEY(visit_id, t),
                 FOREIGN KEY(visit_id) REFERENCES visits(id) ON DELETE CASCADE
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS visit_vectors (
+                visit_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                crop_revision INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(visit_id, version),
+                FOREIGN KEY(visit_id) REFERENCES visits(id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS checker_cameras (
+                camera_id TEXT PRIMARY KEY,
+                dirty_revision INTEGER NOT NULL DEFAULT 0,
+                processed_revision INTEGER NOT NULL DEFAULT 0,
+                dirty_at INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS checker_results (
+                visit_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                camera_id TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                score REAL,
+                held INTEGER NOT NULL DEFAULT 0,
+                crop_revision INTEGER NOT NULL,
+                at INTEGER NOT NULL,
+                PRIMARY KEY(visit_id, model_id),
+                FOREIGN KEY(visit_id) REFERENCES visits(id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS checker_results_model ON checker_results(camera_id, model_id);
         `);
         // One-time migration: the visits table predates these two columns (BirdNET-Go's
         // own detection reference), so a pre-existing on-disk DB needs them added explicitly --
@@ -590,6 +647,12 @@ export class KestrelStore {
         // One-time migration: BirdNET-Go's `unlikely` tag on each heard call (0 = not tagged, which is also what every older call was).
         const heardCallColumns = new Set((this.db.prepare('PRAGMA table_info(heard_calls)').all() as { name: string }[]).map(column => column.name));
         if (!heardCallColumns.has('unlikely')) this.db.exec('ALTER TABLE heard_calls ADD COLUMN unlikely INTEGER NOT NULL DEFAULT 0');
+        // One-time migration: a seen visit's picture revision (see Visit.cropRevision; every older visit is revision 0, settled), and the revision of the picture
+        // a person's answer was given on (NULL = answered before revisions existed; UNBOUND_REVISION = answered without saying).
+        if (!visitColumns.has('crop_revision')) this.db.exec('ALTER TABLE visits ADD COLUMN crop_revision INTEGER NOT NULL DEFAULT 0');
+        if (!visitColumns.has('crop_pending')) this.db.exec('ALTER TABLE visits ADD COLUMN crop_pending INTEGER NOT NULL DEFAULT 0');
+        const correctionColumns = new Set((this.db.prepare('PRAGMA table_info(corrections)').all() as { name: string }[]).map(column => column.name));
+        if (!correctionColumns.has('crop_revision')) this.db.exec('ALTER TABLE corrections ADD COLUMN crop_revision INTEGER');
         this.recordDetectorCheckStatement = this.db.prepare(`INSERT INTO camera_daily_stats(day,camera_id,checks,empty_checks) VALUES(?,?,1,?)
             ON CONFLICT(day,camera_id) DO UPDATE SET checks=checks+1,empty_checks=empty_checks+excluded.empty_checks`);
         this.recordBirdnetIgnoredStatement = this.db.prepare(`INSERT INTO birdnet_daily_stats(day,ignored) VALUES(?,1)
@@ -643,6 +706,8 @@ export class KestrelStore {
         visit.review = !!row.review_flag;
         visit.firstEver = !!row.first_ever;
         visit.muted = !!row.muted;
+        if (row.kind === 'seen') visit.cropRevision = row.crop_revision;
+        else delete visit.cropRevision;
         if (row.tier) visit.tier = row.tier;
         else delete visit.tier;
         // A new seen visit keeps the decision it was created with, whatever has changed since.
@@ -815,6 +880,10 @@ export class KestrelStore {
     // visit as stored. A replaced photo is the caller's job: it is rewritten in place, since the
     // photo files are named by the visit's id and the stored paths never change.
     applySeenMerge(visitId: string, update: SeenMergeUpdate): Visit | undefined {
+        return this.transaction(() => this.mergeSeen(visitId, update));
+    }
+
+    private mergeSeen(visitId: string, update: SeenMergeUpdate): Visit | undefined {
         const raw = this.getRawVisit(visitId);
         if (!raw || raw.kind !== 'seen') return undefined;
         const visit = this.decodeVisit(raw);
@@ -849,6 +918,7 @@ export class KestrelStore {
         }
         const stored = this.getRawVisit(visitId);
         if (stored) this.considerSpeciesBest(this.decodeVisit(stored), stored.snapshot_file, stored.crop_file);
+        if (update.replaceMedia) this.beginCropReplacement(visitId, Date.now());
         return this.getVisit(visitId);
     }
 
@@ -1386,9 +1456,11 @@ export class KestrelStore {
             .all(cameraId, startedAt - 120_000, startedAt + 120_000, species, startedAt) as unknown as RawVisit[];
     }
 
-    recordCorrection(visit: Visit, from: string, to: string, confirmed: boolean, snapshotFile: string | null, cropFile: string | null): number {
-        const result = this.db.prepare(`INSERT INTO corrections(visit_id,camera_id,at,from_label,to_label,score,confirmed,snapshot_file,crop_file)
-            VALUES(?,?,?,?,?,?,?,?,?)`).run(visit.id, visit.camera.id, Date.now(), from, to, visit.score, Number(confirmed), snapshotFile, cropFile);
+    // `reviewedRevision` is the picture revision the person looked at (see Visit.cropRevision): a number when the caller said, UNBOUND_REVISION when it did
+    // not. Left out, it is stored as NULL, which is what every answer from before revisions existed has.
+    recordCorrection(visit: Visit, from: string, to: string, confirmed: boolean, snapshotFile: string | null, cropFile: string | null, reviewedRevision?: number): number {
+        const result = this.db.prepare(`INSERT INTO corrections(visit_id,camera_id,at,from_label,to_label,score,confirmed,snapshot_file,crop_file,crop_revision)
+            VALUES(?,?,?,?,?,?,?,?,?,?)`).run(visit.id, visit.camera.id, Date.now(), from, to, visit.score, Number(confirmed), snapshotFile, cropFile, reviewedRevision ?? null);
         return Number(result.lastInsertRowid);
     }
 
@@ -1415,6 +1487,205 @@ export class KestrelStore {
             ORDER BY e.created_at DESC LIMIT ?`)
             .all(cameraId, from, MAX_EMBEDDINGS) as { camera_id: string; from_label: string; to_label: string; embedding: Uint8Array }[])
             .map(row => ({ cameraId: row.camera_id, from: row.from_label, to: row.to_label, embedding: Buffer.from(row.embedding) }));
+    }
+
+    // --- Camera alert checker (alert-checker.ts) -------------------------------------------------------------------------------
+
+    // Runs `work` as one SQLite transaction; a call made inside another one joins it. `work` must not be async.
+    transaction<T>(work: () => T): T {
+        if (this.transactionOpen) return work();
+        this.db.exec('BEGIN IMMEDIATE');
+        this.transactionOpen = true;
+        try {
+            const result = work();
+            this.db.exec('COMMIT');
+            return result;
+        } catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        } finally {
+            this.transactionOpen = false;
+        }
+    }
+
+    cropState(visitId: string): { revision: number; pending: boolean } | undefined {
+        const row = this.db.prepare('SELECT crop_revision,crop_pending FROM visits WHERE id=?').get(visitId) as { crop_revision: number; crop_pending: number } | undefined;
+        return row ? { revision: Number(row.crop_revision), pending: !!row.crop_pending } : undefined;
+    }
+
+    // A better photo is about to be written over this visit's saved one. Before the file is touched: the revision moves on and is marked pending (no answer
+    // is taken for it until finishCropReplacement), every vector and learned example of the old picture goes, and what a frozen model said about the old
+    // picture stops counting. Returns the new revision.
+    beginCropReplacement(visitId: string, now: number): number | undefined {
+        return this.transaction(() => {
+            const row = this.db.prepare('SELECT camera_id,crop_revision FROM visits WHERE id=?').get(visitId) as { camera_id: string; crop_revision: number } | undefined;
+            if (!row) return undefined;
+            const revision = Number(row.crop_revision) + 1;
+            this.db.prepare('UPDATE visits SET crop_revision=?,crop_pending=1 WHERE id=?').run(revision, visitId);
+            this.db.prepare('DELETE FROM visit_vectors WHERE visit_id=?').run(visitId);
+            this.db.prepare("UPDATE checker_results SET outcome='changed_photo' WHERE visit_id=?").run(visitId);
+            this.db.prepare('DELETE FROM embeddings WHERE correction_id IN (SELECT id FROM corrections WHERE visit_id=?)').run(visitId);
+            this.markCheckerDirty(row.camera_id, now);
+            return revision;
+        });
+    }
+
+    // The photo write is over (it worked, or it did not: the file on disk is then whatever it is, and the next vector is made from it). With the new
+    // picture's own vector, which is stored for the new revision.
+    finishCropReplacement(visitId: string, revision: number, now: number, picture?: { version: string; vector: Uint8Array }): void {
+        const changed = this.db.prepare('UPDATE visits SET crop_pending=0 WHERE id=? AND crop_revision=? AND crop_pending=1').run(visitId, revision);
+        if (Number(changed.changes) > 0 && picture) this.putVector(visitId, picture.version, revision, picture.vector, now);
+    }
+
+    // A write that was interrupted by a restart: the old vector is long gone, the revision has moved on, and the vector is made again from the file on disk.
+    recoverCropReplacements(now: number): string[] {
+        const rows = this.db.prepare('SELECT id,camera_id FROM visits WHERE crop_pending=1').all() as { id: string; camera_id: string }[];
+        for (const row of rows) {
+            this.db.prepare('UPDATE visits SET crop_pending=0 WHERE id=?').run(row.id);
+            this.markCheckerDirty(row.camera_id, now);
+        }
+        return rows.map(row => row.id);
+    }
+
+    // Keeps a vector only for the picture revision it was made from, and only while that revision is the visit's current, settled one.
+    putVector(visitId: string, version: string, revision: number, vector: Uint8Array, now: number): boolean {
+        const result = this.db.prepare(`INSERT OR REPLACE INTO visit_vectors(visit_id,version,crop_revision,vector,created_at)
+            SELECT id,?,?,?,? FROM visits WHERE id=? AND crop_revision=? AND crop_pending=0`).run(version, revision, vector, now, visitId, revision);
+        return Number(result.changes) > 0;
+    }
+
+    getVector(visitId: string, version: string): { revision: number; vector: Uint8Array } | undefined {
+        const row = this.db.prepare('SELECT crop_revision,vector FROM visit_vectors WHERE visit_id=? AND version=?').get(visitId, version) as { crop_revision: number; vector: Uint8Array } | undefined;
+        return row ? { revision: Number(row.crop_revision), vector: row.vector } : undefined;
+    }
+
+    // The species example a correction teaches the live labeller, from the vector already kept for the visit: no model call. False when there is none.
+    addEmbeddingFromVector(correctionId: number, version: string): boolean {
+        const row = this.db.prepare(`SELECT c.camera_id,c.from_label,c.to_label,vv.vector FROM corrections c
+            JOIN visits v ON v.id=c.visit_id AND v.crop_pending=0
+            JOIN visit_vectors vv ON vv.visit_id=v.id AND vv.version=? AND vv.crop_revision=v.crop_revision
+            WHERE c.id=?`).get(version, correctionId) as { camera_id: string; from_label: string; to_label: string; vector: Uint8Array } | undefined;
+        if (!row) return false;
+        this.addEmbedding(correctionId, row.camera_id, row.from_label, row.to_label, Buffer.from(row.vector));
+        return true;
+    }
+
+    // The vectors made with an older embedding version are of no use to a model built on this one.
+    dropVectorsExcept(version: string): void {
+        this.db.prepare('DELETE FROM visit_vectors WHERE version<>?').run(version);
+    }
+
+    markCheckerDirty(cameraId: string, now: number): void {
+        this.db.prepare(`INSERT INTO checker_cameras(camera_id,dirty_revision,dirty_at) VALUES(?,1,?)
+            ON CONFLICT(camera_id) DO UPDATE SET dirty_revision=dirty_revision+1,dirty_at=excluded.dirty_at`).run(cameraId, now);
+    }
+
+    private decodeCheckerCamera(row: { camera_id: string; dirty_revision: number; processed_revision: number; dirty_at: number; state: string }): CheckerCameraRow {
+        return { cameraId: row.camera_id, dirtyRevision: Number(row.dirty_revision), processedRevision: Number(row.processed_revision), dirtyAt: Number(row.dirty_at), state: row.state };
+    }
+
+    checkerCameras(): CheckerCameraRow[] {
+        return (this.db.prepare('SELECT * FROM checker_cameras ORDER BY camera_id').all() as { camera_id: string; dirty_revision: number; processed_revision: number; dirty_at: number; state: string }[])
+            .map(row => this.decodeCheckerCamera(row));
+    }
+
+    getCheckerCamera(cameraId: string): CheckerCameraRow | undefined {
+        const row = this.db.prepare('SELECT * FROM checker_cameras WHERE camera_id=?').get(cameraId) as { camera_id: string; dirty_revision: number; processed_revision: number; dirty_at: number; state: string } | undefined;
+        return row ? this.decodeCheckerCamera(row) : undefined;
+    }
+
+    saveCheckerState(cameraId: string, state: string): void {
+        this.db.prepare(`INSERT INTO checker_cameras(camera_id,state) VALUES(?,?) ON CONFLICT(camera_id) DO UPDATE SET state=excluded.state`).run(cameraId, state);
+    }
+
+    // Everything up to `revision` has been looked at; later changes stay dirty.
+    markCheckerProcessed(cameraId: string, revision: number): void {
+        this.db.prepare('UPDATE checker_cameras SET processed_revision=MAX(processed_revision,?) WHERE camera_id=?').run(revision, cameraId);
+    }
+
+    // A person's current verdict on a visit (see VERDICT_SQL): 'animal', 'not_animal', 'unknown' or 'none'.
+    currentVerdict(visitId: string): 'animal' | 'not_animal' | 'unknown' | 'none' {
+        const row = this.db.prepare(`SELECT ${VERDICT_SQL} AS verdict FROM visits WHERE id=?`).get(visitId) as { verdict: 'animal' | 'not_animal' | 'unknown' | 'none' } | undefined;
+        return row?.verdict ?? 'none';
+    }
+
+    // The labelled pictures a model may learn from: one camera's seen visits with a settled crop and a vector for the current revision, whose latest answer is
+    // an animal or not an animal and was given on that same revision. An answer from before revisions existed (NULL) counts while the picture is still its first.
+    // Newest first.
+    checkerExamples(cameraId: string, version: string, now: number, limit: number): CheckerExampleRow[] {
+        return (this.db.prepare(`SELECT v.id AS id,v.started_at AS started,${VERDICT_SQL} AS verdict,vv.vector AS vector ${CHECKER_EXAMPLE_FROM}
+            ORDER BY v.started_at DESC,v.id DESC LIMIT ?`).all(version, cameraId, now - CHECKER_WINDOW_MS, limit) as { id: string; started: number; verdict: string; vector: Uint8Array }[])
+            .map(row => ({ id: row.id, at: Number(row.started), real: row.verdict === 'animal', vector: row.vector }));
+    }
+
+    // Cameras that have labelled pictures in the checker's window.
+    checkerLabelledCameras(now: number): string[] {
+        return (this.db.prepare(`SELECT DISTINCT camera_id FROM visits WHERE kind='seen' AND crop_file IS NOT NULL AND started_at>=? AND ${VERDICT_SQL} IN ('animal','not_animal')`)
+            .all(now - CHECKER_WINDOW_MS) as { camera_id: string }[]).map(row => row.camera_id);
+    }
+
+    checkerLearningCounts(cameraId: string, version: string, now: number): { real: number; notAnimal: number } {
+        const rows = this.db.prepare(`SELECT ${VERDICT_SQL} AS verdict,COUNT(*) AS count ${CHECKER_EXAMPLE_FROM} GROUP BY verdict`)
+            .all(version, cameraId, now - CHECKER_WINDOW_MS) as { verdict: string; count: number }[];
+        const count = (verdict: string): number => Number(rows.find(row => row.verdict === verdict)?.count ?? 0);
+        return { real: count('animal'), notAnimal: count('not_animal') };
+    }
+
+    // Labelled pictures that still need work: a vector (made from the crop file) or, for a named species, the example the live labeller learns from. Newest first.
+    checkerBackfill(cameraId: string, version: string, now: number, limit: number, speciesOnly = false): CheckerBackfillRow[] {
+        const species = `${VERDICT_SQL}='animal' AND c.to_label NOT IN ('not_animal','unknown','Unidentified animal')`;
+        return (this.db.prepare(`SELECT v.id AS visitId,v.camera_id AS cameraId,v.crop_file AS cropFile,v.crop_revision AS revision,c.id AS correctionId,c.from_label AS fromLabel,c.to_label AS toLabel,
+                (${species}) AS speciesVerdict,(vv.visit_id IS NULL) AS needsVector,(e.correction_id IS NULL) AS needsEmbedding
+            FROM visits v
+            JOIN corrections c ON c.id=(SELECT MAX(id) FROM corrections WHERE visit_id=v.id)
+            LEFT JOIN visit_vectors vv ON vv.visit_id=v.id AND vv.version=? AND vv.crop_revision=v.crop_revision
+            LEFT JOIN embeddings e ON e.correction_id=c.id
+            WHERE v.camera_id=? AND v.kind='seen' AND v.crop_file IS NOT NULL AND v.crop_pending=0 AND v.started_at>=?
+              AND ${VERDICT_SQL} IN ('animal','not_animal')
+              AND (c.crop_revision=v.crop_revision OR (c.crop_revision IS NULL AND v.crop_revision=0))
+              AND (vv.visit_id IS NULL OR (${species} AND e.correction_id IS NULL))${speciesOnly ? ` AND (${species})` : ''}
+            ORDER BY v.started_at DESC,v.id DESC LIMIT ?`).all(version, cameraId, now - CHECKER_WINDOW_MS, limit) as { visitId: string; cameraId: string; cropFile: string; revision: number; correctionId: number; fromLabel: string; toLabel: string; speciesVerdict: number; needsVector: number; needsEmbedding: number }[])
+            .map(row => ({ visitId: row.visitId, cameraId: row.cameraId, cropFile: row.cropFile, revision: Number(row.revision), correctionId: Number(row.correctionId), from: row.fromLabel, to: row.toLabel,
+                speciesVerdict: !!row.speciesVerdict, needsVector: !!row.needsVector, needsEmbedding: !!row.needsEmbedding }));
+    }
+
+    putCheckerResults(rows: readonly CheckerResultRow[]): void {
+        const insert = this.db.prepare('INSERT OR REPLACE INTO checker_results(visit_id,model_id,camera_id,outcome,score,held,crop_revision,at) VALUES(?,?,?,?,?,?,?,?)');
+        for (const row of rows) insert.run(row.visitId, row.modelId, row.cameraId, row.outcome, row.score, Number(row.held), row.cropRevision, row.at);
+    }
+
+    checkerResultsFor(visitId: string): CheckerResultRow[] {
+        return (this.db.prepare('SELECT * FROM checker_results WHERE visit_id=? ORDER BY model_id').all(visitId) as { visit_id: string; model_id: string; camera_id: string; outcome: CheckerOutcome; score: number | null; held: number; crop_revision: number; at: number }[])
+            .map(row => ({ visitId: row.visit_id, modelId: row.model_id, cameraId: row.camera_id, outcome: row.outcome, score: row.score, held: !!row.held, cropRevision: Number(row.crop_revision), at: Number(row.at) }));
+    }
+
+    // What one frozen model said about the new visits that a person has since judged on the very picture it scored: only these can count for or against it.
+    checkerTrialSamples(cameraId: string, modelId: string): CheckerTrialSample[] {
+        return (this.db.prepare(`SELECT v.id AS visitId,v.started_at AS started,${VERDICT_SQL} AS verdict,r.held AS held
+            FROM checker_results r
+            JOIN visits v ON v.id=r.visit_id
+            JOIN corrections c ON c.id=(SELECT MAX(id) FROM corrections WHERE visit_id=v.id)
+            WHERE r.camera_id=? AND r.model_id=? AND r.outcome='scored' AND v.crop_pending=0 AND v.crop_revision=r.crop_revision AND c.crop_revision=v.crop_revision
+              AND ${VERDICT_SQL} IN ('animal','not_animal')`).all(cameraId, modelId) as { visitId: string; started: number; verdict: string; held: number }[])
+            .map(row => ({ visitId: row.visitId, at: Number(row.started), real: row.verdict === 'animal', held: !!row.held }));
+    }
+
+    // Did this model keep this alert back, as scored on the visit's own picture?
+    checkerHeld(visitId: string, modelId: string): boolean {
+        return !!this.db.prepare(`SELECT 1 FROM checker_results r JOIN visits v ON v.id=r.visit_id
+            WHERE r.visit_id=? AND r.model_id=? AND r.outcome='scored' AND r.held=1 AND json_extract(v.data,'$.seenAlert.reason')='checker'`).get(visitId, modelId);
+    }
+
+    // Only what a trial or the active model needs is kept: everything said by any other model of this camera goes.
+    dropCheckerResultsExcept(cameraId: string, keepModelIds: readonly string[]): void {
+        const marks = keepModelIds.map(() => '?').join(',');
+        this.db.prepare(`DELETE FROM checker_results WHERE camera_id=? ${marks ? `AND model_id NOT IN (${marks})` : ''}`).run(cameraId, ...keepModelIds);
+    }
+
+    pruneChecker(now: number): void {
+        const cutoff = now - CHECKER_WINDOW_MS;
+        this.db.prepare('DELETE FROM visit_vectors WHERE visit_id IN (SELECT id FROM visits WHERE started_at<?)').run(cutoff);
+        this.db.prepare('DELETE FROM checker_results WHERE at<?').run(cutoff);
     }
 
     correctionStats(): { total: number; sinceRetrain: number; retrainedAt: number } {
@@ -1531,6 +1802,7 @@ export class KestrelStore {
         }
         const expired = (this.db.prepare('SELECT id FROM visits WHERE started_at<?').all(now - VISIT_RETENTION_MS) as { id: string }[]).map(row => row.id);
         this.removeVisits(expired);
+        this.pruneChecker(now);
         const correctionCrops = this.db.prepare('SELECT id,visit_id,crop_file FROM corrections WHERE crop_file IS NOT NULL ORDER BY at DESC')
             .all() as { id: number; visit_id: string; crop_file: string }[];
         for (const correction of correctionCrops.slice(MAX_CORRECTION_CROPS)) {

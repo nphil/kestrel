@@ -8,6 +8,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -15,6 +16,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .announced import AnnouncedVisits, new_visit_from_event, visit_id
+from .checker_notice import CLAIM_PREFIX, checker_event_id, checker_notice_from_event
 from .client import KestrelApiError, KestrelClient
 from .const import (
     BIRDNET_GO_INTERNAL_URL,
@@ -183,7 +185,9 @@ class KestrelCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise KestrelApiError("Kestrel returned an invalid event sequence") from err
             events = response.get("events", [])
             if isinstance(events, list):
-                self.announced.record(_new_visit_ids(events))
+                self.announced.record(
+                    [*_new_visit_ids(events), *(f"{CLAIM_PREFIX}{identifier}" for identifier in map(checker_event_id, events) if identifier)]
+                )
             await self.announced.async_save()
         self._announcements_ready = True
 
@@ -286,6 +290,18 @@ class KestrelCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(current)
         if events:
             async_dispatcher_send(self.hass, SIGNAL_EVENTS, events)
+            self._announce_checker_notices(events)
+
+    def _announce_checker_notices(self, events: list[dict[str, Any]]) -> None:
+        """Put each alert-checker change in Home Assistant's notification list once: the plugin replays events and an id can only be claimed once."""
+        for event in events:
+            notice = checker_notice_from_event(event)
+            if notice is None or not self.announced.claim(f"{CLAIM_PREFIX}{notice.event_id}"):
+                continue
+            if notice.message is None:
+                persistent_notification.async_dismiss(self.hass, notice.notification_id)
+            else:
+                persistent_notification.async_create(self.hass, notice.message, title=notice.title, notification_id=notice.notification_id)
 
 
 def _new_visit_ids(events: list[Any]) -> list[str]:

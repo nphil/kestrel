@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import type { FFmpegInput, HttpRequest, HttpRequestHandler, HttpResponse, Setting, Settings, SettingValue, VideoClips, VideoRecorder } from '@scrypted/sdk';
 import { ScryptedDeviceBase, ScryptedInterface, ScryptedMimeTypes } from '@scrypted/sdk';
 import mqtt, { type MqttClient } from 'mqtt';
+import { AlertChecker, EMBEDDING_VERSION, isCheckerMode, parseVector, type CheckerMode, type CheckerNotice } from './alert-checker';
 import { isConfidentAlignment, isPlausibleOffset, measureAlignment } from './align';
 import { ChangeGate } from './changes';
 import { CLIP_STORE_DIR, ClipKeeper, cutClip, decodeGrayFrames, keptClipFile, parseClipDelete, parseOlderThan, removeStalePartials, stopRunningCuts, UNCONFIRMED_CLIP_DAYS, videoDurationMs } from './clipfiles';
@@ -23,7 +24,7 @@ import { commonnessFor } from './seasonal';
 import { SEASONAL_PRIOR } from './seasonal-prior';
 import { KeyedQueue, SameMomentTracker, UNIDENTIFIED_ANIMAL, decideSeenAlert, decideSeenCommit, findEventsRecorderClip, isConfirmableSpecies, isSeenAlertMode, mergeSeenDetection, normalizedTime } from './seen';
 import type { SeenAlertMode } from './seen';
-import { ALIGN_MIN_SAMPLES, KestrelStore, parseHighlightKind, parseSpeciesPeriod, type ClipSource, type EventItem, type EventsResponse, type PurgeResult, type Visit, type VisitGroup, type VisitKind, type VisitStatus } from './store';
+import { ALIGN_MIN_SAMPLES, KestrelStore, UNBOUND_REVISION, parseHighlightKind, parseSpeciesPeriod, type ClipSource, type EventItem, type EventsResponse, type PurgeResult, type Visit, type VisitGroup, type VisitKind, type VisitStatus } from './store';
 import { sdk } from './sdkFix';
 import { SPECIES_GROUPS } from './species-groups';
 import { GENUS_CLASS, SPECIES_CLASS, type TaxonomicClass } from './taxonomy';
@@ -51,6 +52,7 @@ const ALIGN_SWEEP_LIMIT = 20;
 // The NVR answers a recording request in a few seconds; one that takes longer than this has hung.
 const NVR_REQUEST_TIMEOUT_MS = 60_000;
 const CLIP_POLL_MS = 5_000;
+const CHECKER_TICK_MS = 5_000;
 const MEDIA_BUDGET_BYTES = 300 * 1024 * 1024;
 const MAX_LONG_POLLS = 100;
 // How many visits one `visits/lookup` may ask for, and how many models one `visits/<id>/models` may carry.
@@ -104,6 +106,22 @@ function slugify(value: string): string {
 function asNumber(value: unknown): number | undefined {
     const number = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
     return Number.isFinite(number) ? number : undefined;
+}
+
+interface SettingsView {
+    mutedSpecies: string[];
+    heardNotify: 'new_only' | 'never';
+    seenAlertModes: Record<string, SeenAlertMode>;
+    seenCheckerModes: Record<string, CheckerMode>;
+}
+
+// The picture revision a caller says it looked at: a whole number, or nothing at all.
+function parseCropRevision(body: Record<string, unknown>): number | undefined {
+    const revision = body.cropRevision;
+    if (revision === undefined || revision === null) return undefined;
+    if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0)
+        throw Object.assign(new Error('cropRevision must be a whole number'), { status: 400 });
+    return revision;
 }
 function systemDeviceValue<T>(id: string, property: string): T | undefined {
     return sdk.systemManager.getSystemState()[id]?.[property]?.value as T | undefined;
@@ -227,6 +245,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
     private backfillRetries = 0;
     // Kestrel's own copies of clips (see clipfiles.ts); created once the store is open.
     private clips?: ClipKeeper;
+    private alertChecker?: AlertChecker;
     // The camera list as it was when it was last published: the 30 s refresh only publishes a `camera`
     // event when the list now differs (online, health, drops, latest sighting, names).
     private cameraGate = new ChangeGate();
@@ -247,6 +266,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
     private eventWaiters = new Set<() => void>();
     private clipTimer?: NodeJS.Timeout;
     private healthTimer?: NodeJS.Timeout;
+    private checkerTimer?: NodeJS.Timeout;
     private maintenanceTimer?: NodeJS.Timeout;
     private backfillTimer?: NodeJS.Timeout;
     private alignTimer?: NodeJS.Timeout;
@@ -277,6 +297,24 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             announce: visit => this.publishEvent('visit_updated', visit),
             warn: message => this.console.warn(message),
         });
+        this.alertChecker = new AlertChecker({
+            store: this.store,
+            mode: cameraId => this.checkerModes()[cameraId] ?? 'auto',
+            cameraName: cameraId => this.cameras.get(cameraId)?.name ?? cameraId,
+            embed: async file => {
+                let picture: Buffer;
+                try {
+                    picture = await readFile(file);
+                } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+                    throw error;
+                }
+                return embedCrop(picture);
+            },
+            publish: notice => this.publishEvent('checker', notice),
+            warn: message => this.console.warn(message),
+        });
+        this.alertChecker.start(Date.now());
         this.heard = new HeardIngest({
             store: this.store,
             cooldownMs: () => this.cooldownMs(),
@@ -340,6 +378,11 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
     private get db(): KestrelStore {
         if (!this.store) throw new Error('Kestrel storage has not initialized');
         return this.store;
+    }
+
+    private get checker(): AlertChecker {
+        if (!this.alertChecker) throw new Error('Kestrel storage has not initialized');
+        return this.alertChecker;
     }
 
     private get keeper(): ClipKeeper {
@@ -552,9 +595,11 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         const capture = await pending.capture;
         let finalSpecies = species;
         let visitStatus: 'auto' | 'learned' = 'auto';
+        // The crop's CLIP vector is made once, here: it serves the species learning below and is kept with the visit for the alert checker.
+        let picture: Buffer | undefined;
         try {
-            const queryBuffer = await embedCrop(capture.crop);
-            const query = queryBuffer && embeddingFromBuffer(queryBuffer);
+            picture = await embedCrop(capture.crop);
+            const query = picture && embeddingFromBuffer(picture);
             if (query) {
                 const examples: LearningExample[] = [];
                 for (const candidate of this.db.learningExamples(pending.cameraId, detectionLabel)) {
@@ -569,10 +614,10 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         }
         // One detection commits at a time per camera, so two reports of the same animal a moment apart
         // see each other's visit instead of both creating one.
-        return this.cameraQueue.run(pending.cameraId, () => this.commitDetection(pending, capture, finalSpecies, visitStatus, detectionLabel));
+        return this.cameraQueue.run(pending.cameraId, () => this.commitDetection(pending, capture, finalSpecies, visitStatus, detectionLabel, picture));
     }
 
-    private async commitDetection(pending: PendingDetection, capture: { snapshot: Buffer; crop: Buffer }, finalSpecies: string, visitStatus: 'auto' | 'learned', detectionLabel: string): Promise<Visit | undefined> {
+    private async commitDetection(pending: PendingDetection, capture: { snapshot: Buffer; crop: Buffer }, finalSpecies: string, visitStatus: 'auto' | 'learned', detectionLabel: string, picture: Buffer | undefined): Promise<Visit | undefined> {
         // The same animal at the same moment is one visit whatever each detection is labelled; only
         // after that does the per-species cooldown (earlier SEEN visits only) choose skip or create.
         const decision = decideSeenCommit(this.db, this.sameMoment, this.cooldownMs(),
@@ -583,7 +628,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             const target = decision.target;
             const worthAsking = target.labelScore == null || finalSpecies !== target.species || (pending.score ?? -1) > (target.score ?? -1);
             const labelScore = worthAsking ? await this.labelScoreFor(pending, capture.crop, detectionLabel) : null;
-            return this.mergeDetection(target, pending, capture, finalSpecies, visitStatus, detectionLabel, labelScore);
+            return this.mergeDetection(target, pending, capture, finalSpecies, visitStatus, detectionLabel, labelScore, picture);
         }
         if (decision.action === 'skip') return undefined;
         if (!this.mediaDirs) throw new Error('Media storage has not initialized');
@@ -600,10 +645,17 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             clip: { state: 'pending', expectedReadyAt: pending.startedAt + CLIP_EXPECTED_DELAY_MS }, heard: null, audio: null,
             suggestions: this.suggestionsFor(camera.id, finalSpecies, detectionLabel), firstEver, muted: this.mutedSpecies().includes(finalSpecies), notify: false,
         };
-        // Decided once, here, and kept as it was sent whatever happens to the visit or the setting later.
-        visit.seenAlert = decideSeenAlert(this.seenAlertModes()[camera.id] ?? 'all', visit.muted, finalSpecies);
+        // Decided once, here, and kept as it was sent whatever happens to the visit or the setting later. The camera's own setting comes first; the alert
+        // checker can only add a hold to an alert that setting let through.
+        const checked = this.checker.decide(decideSeenAlert(this.seenAlertModes()[camera.id] ?? 'all', visit.muted, finalSpecies), camera.id, picture);
+        visit.seenAlert = checked.alert;
         visit.notify = visit.seenAlert.allowed;
         this.db.saveVisit(visit, { detectionLabel, snapshotFile, cropFile });
+        try {
+            this.checker.record(id, camera.id, pending.startedAt, checked.decision, picture, Date.now());
+        } catch (error) {
+            this.console.warn(`The alert checker could not keep what it found for visit ${id}: ${String(error)}`);
+        }
         this.db.considerSpeciesBest(visit, snapshotFile, cropFile);
         this.sameMoment.remember(camera.id, id, pending.startedAt);
         // Boxes that were waiting for this visit are now its own. No await between this and `remember`, so no event can fall in between.
@@ -618,7 +670,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
     // keeps the species (ties: the earlier detection), the other label becomes a 'model'
     // suggestion, and a better score also supplies the photo. The visit keeps its one clip, one
     // visit_new, and only publishes visit_updated when the merge changed something.
-    private async mergeDetection(target: Visit, pending: PendingDetection, capture: { snapshot: Buffer; crop: Buffer }, finalSpecies: string, visitStatus: 'auto' | 'learned', detectionLabel: string, labelScore: number | null): Promise<Visit> {
+    private async mergeDetection(target: Visit, pending: PendingDetection, capture: { snapshot: Buffer; crop: Buffer }, finalSpecies: string, visitStatus: 'auto' | 'learned', detectionLabel: string, labelScore: number | null, picture: Buffer | undefined): Promise<Visit> {
         const merged = mergeSeenDetection({
             store: this.db,
             tracker: this.sameMoment,
@@ -629,14 +681,21 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         // The merge has just taught the tracker this visit: boxes waiting for this moment are its own, and later ones go straight in.
         this.recorder.attach(target.camera.id, target.id, Math.min(target.startedAt, pending.startedAt));
         if (!merged.changed) return merged.visit;
-        // The database change is complete before the photo is rewritten; the photo's file name is
-        // the visit's id, so the stored paths do not change.
-        if (merged.plan.replaceMedia && this.mediaDirs) {
-            try {
-                await saveCapture(this.mediaDirs, target.id, capture);
-            } catch (error) {
-                this.console.warn(`Could not replace the photo of visit ${target.id} after merging a better detection: ${String(error)}`);
+        // The store has already moved the visit on to a new picture revision and marked it pending (no answer is taken for it until it is settled), before
+        // the file is touched; the photo's file name is the visit's id, so the stored paths do not change. However the write goes, it is settled here, and
+        // the new picture's own vector is kept only when the new file was written.
+        if (merged.plan.replaceMedia) {
+            const revision = merged.visit.cropRevision;
+            let written = false;
+            if (this.mediaDirs) {
+                try {
+                    await saveCapture(this.mediaDirs, target.id, capture);
+                    written = true;
+                } catch (error) {
+                    this.console.warn(`Could not replace the photo of visit ${target.id} after merging a better detection: ${String(error)}`);
+                }
             }
+            if (revision !== undefined) this.db.finishCropReplacement(target.id, revision, Date.now(), written && picture && parseVector(picture) ? { version: EMBEDDING_VERSION, vector: picture } : undefined);
         }
         if (merged.plan.speciesChanged) await this.linkRelatedVisit(merged.visit);
         const saved = this.db.getVisit(target.id) ?? merged.visit;
@@ -695,6 +754,14 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         const modes: Record<string, SeenAlertMode> = {};
         if (stored && typeof stored === 'object' && !Array.isArray(stored))
             for (const [id, mode] of Object.entries(stored)) if (isSeenAlertMode(mode)) modes[id] = mode;
+        return modes;
+    }
+
+    private checkerModes(): Record<string, CheckerMode> {
+        const stored = this.db.getJsonSetting<unknown>('seenCheckerModes', {});
+        const modes: Record<string, CheckerMode> = {};
+        if (stored && typeof stored === 'object' && !Array.isArray(stored))
+            for (const [id, mode] of Object.entries(stored)) if (isCheckerMode(mode)) modes[id] = mode;
         return modes;
     }
 
@@ -1000,7 +1067,24 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         }
     }
 
-    private async correctVisit(id: string, species: string): Promise<Visit> {
+    // An answer may only be taken for the picture the person looked at: not while the picture is being replaced, and not after it was. A caller that names
+    // no revision is taken to have seen the current one, but its answer is recorded as bound to none (UNBOUND_REVISION), so it never counts as evidence.
+    private requireCurrentPicture(id: string, cropRevision: number | undefined): void {
+        const state = this.db.cropState(id);
+        if (!state) throw Object.assign(new Error('Visit not found'), { status: 404 });
+        if (state.pending || (cropRevision !== undefined && cropRevision !== state.revision))
+            throw Object.assign(new Error('The picture changed while you were answering; reload to see the new one'), { status: 409 });
+    }
+
+    // What an answer sets in motion for the alert checker, inside the same transaction as the answer: the camera has something new to learn from, a species
+    // answer teaches the live labeller from the vector already kept for the picture (no model call, so nothing waits), and an animal that the checker had
+    // held back takes it off duty at once. Returns the notice to publish once the answer is saved.
+    private afterAnswer(visit: Visit, correctionId: number, species: string): CheckerNotice | undefined {
+        if (species !== 'not_animal' && species !== 'unknown' && species !== UNIDENTIFIED_ANIMAL) this.db.addEmbeddingFromVector(correctionId, EMBEDDING_VERSION);
+        return this.checker.afterVerdict(visit.id, visit.camera.id, correctionId, Date.now());
+    }
+
+    private correctVisit(id: string, species: string, cropRevision?: number): Visit {
         const current = this.db.getVisit(id);
         const raw = this.db.getRawVisit(id);
         if (!current || !raw) throw Object.assign(new Error('Visit not found'), { status: 404 });
@@ -1011,25 +1095,22 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         const updated: Visit = { ...current, species: target, grp: groupForSpecies(target, current.kind), status, review: false };
         updated.muted = this.mutedSpecies().includes(target);
         updated.notify = updated.kind === 'seen' ? !updated.muted : !updated.muted && updated.firstEver && this.db.getSetting('heardNotify', 'new_only') !== 'never';
-        const correctionId = this.db.recordCorrection(updated, from, target, false, raw.snapshot_file, raw.crop_file);
-        this.db.saveVisit(updated, { lastChangeAt: Date.now(), undoData: JSON.stringify(current), lastCorrectionId: correctionId, detectionLabel: raw.detection_label, review: false });
-        this.db.refreshSpeciesBestForVisit(id);
-        this.refreshFirstEver(current.kind, current.species, target);
-        if (raw.crop_file) {
-            try {
-                const embedding = await embedCrop(await readFile(raw.crop_file));
-                if (embedding) this.db.addEmbedding(correctionId, current.camera.id, from, target, embedding);
-            } catch (error) {
-                this.console.warn(`CLIP embedding failed for correction ${id}: ${String(error)}`);
-            }
-        }
-        this.db.considerSpeciesBest(updated, raw.snapshot_file, raw.crop_file);
+        const notice = this.db.transaction(() => {
+            this.requireCurrentPicture(id, cropRevision);
+            const correctionId = this.db.recordCorrection(updated, from, target, false, raw.snapshot_file, raw.crop_file, cropRevision ?? UNBOUND_REVISION);
+            this.db.saveVisit(updated, { lastChangeAt: Date.now(), undoData: JSON.stringify(current), lastCorrectionId: correctionId, detectionLabel: raw.detection_label, review: false });
+            this.db.refreshSpeciesBestForVisit(id);
+            this.refreshFirstEver(current.kind, current.species, target);
+            this.db.considerSpeciesBest(updated, raw.snapshot_file, raw.crop_file);
+            return this.afterAnswer(updated, correctionId, target);
+        });
         const result = this.db.getVisit(id) ?? updated;
         this.publishEvent('visit_updated', result);
+        if (notice) this.publishEvent('checker', notice);
         return result;
     }
 
-    private async confirmVisit(id: string, alsoHeard: boolean): Promise<Visit> {
+    private confirmVisit(id: string, alsoHeard: boolean, cropRevision?: number): Visit {
         const current = this.db.getVisit(id);
         const raw = this.db.getRawVisit(id);
         if (!current || !raw) throw Object.assign(new Error('Visit not found'), { status: 404 });
@@ -1042,19 +1123,16 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             if (heard) updated.heard = { visitId: heard.id, species: heard.species, hasAudio: heard.birdnet_detection_id != null,
                 birdnetDetectionId: heard.birdnet_detection_id, birdnetClip: heard.birdnet_clip };
         }
-        const correctionId = this.db.recordCorrection(updated, from, current.species, true, raw.snapshot_file, raw.crop_file);
-        this.db.saveVisit(updated, { lastChangeAt: Date.now(), undoData: JSON.stringify(current), lastCorrectionId: correctionId, review: false });
-        this.refreshFirstEver(current.kind, current.species);
-        if (raw.crop_file) {
-            try {
-                const embedding = await embedCrop(await readFile(raw.crop_file));
-                if (embedding) this.db.addEmbedding(correctionId, current.camera.id, from, current.species, embedding);
-            } catch (error) {
-                this.console.warn(`CLIP embedding failed for confirmation ${id}: ${String(error)}`);
-            }
-        }
+        const notice = this.db.transaction(() => {
+            this.requireCurrentPicture(id, cropRevision);
+            const correctionId = this.db.recordCorrection(updated, from, current.species, true, raw.snapshot_file, raw.crop_file, cropRevision ?? UNBOUND_REVISION);
+            this.db.saveVisit(updated, { lastChangeAt: Date.now(), undoData: JSON.stringify(current), lastCorrectionId: correctionId, review: false });
+            this.refreshFirstEver(current.kind, current.species);
+            return this.afterAnswer(updated, correctionId, current.species);
+        });
         const result = this.db.getVisit(id) ?? updated;
         this.publishEvent('visit_updated', result);
+        if (notice) this.publishEvent('checker', notice);
         return result;
     }
 
@@ -1063,17 +1141,23 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         if (!raw) throw Object.assign(new Error('Visit not found'), { status: 404 });
         if (!raw.last_change_at || !raw.undo_data || !raw.last_correction_id || Date.now() - raw.last_change_at > 10_000)
             throw Object.assign(new Error('Undo window has expired'), { status: 409 });
+        const correctionId = raw.last_correction_id;
         const current = this.db.getVisit(id);
         const previous = JSON.parse(raw.undo_data) as Visit;
         if (!current) throw Object.assign(new Error('Visit not found'), { status: 404 });
         const restored: Visit = { ...current, species: previous.species, grp: previous.grp, status: previous.status, muted: previous.muted, notify: previous.notify, review: previous.review, heard: previous.heard };
-        this.db.deleteCorrection(raw.last_correction_id);
-        this.db.saveVisit(restored, { lastChangeAt: null, undoData: null, lastCorrectionId: null, review: !!previous.review });
-        this.refreshFirstEver(current.kind, current.species, previous.species);
-        this.db.refreshSpeciesBestForVisit(id);
-        this.db.considerSpeciesBest(restored, raw.snapshot_file, raw.crop_file);
+        // The answer goes and the visit returns to what it was, the camera's learning is told, and a checker that this answer had taken off duty goes back on.
+        const notice = this.db.transaction(() => {
+            this.db.deleteCorrection(correctionId);
+            this.db.saveVisit(restored, { lastChangeAt: null, undoData: null, lastCorrectionId: null, review: !!previous.review });
+            this.refreshFirstEver(current.kind, current.species, previous.species);
+            this.db.refreshSpeciesBestForVisit(id);
+            this.db.considerSpeciesBest(restored, raw.snapshot_file, raw.crop_file);
+            return this.checker.afterUndo(current.camera.id, correctionId, Date.now());
+        });
         const result = this.db.getVisit(id) ?? restored;
         this.publishEvent('visit_updated', result);
+        if (notice) this.publishEvent('checker', notice);
         return result;
     }
 
@@ -1085,17 +1169,26 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             if (name !== 'not_animal' && name !== 'unknown') this.db.recomputeFirstEverForSpecies(name);
     }
 
-    private async settingsGet(): Promise<{ mutedSpecies: string[]; heardNotify: 'new_only' | 'never'; seenAlertModes: Record<string, SeenAlertMode> }> {
-        return { mutedSpecies: this.mutedSpecies(), seenAlertModes: this.seenAlertModes(), heardNotify: this.db.getSetting('heardNotify', 'new_only') === 'never' ? 'never' : 'new_only' };
+    private async settingsGet(): Promise<SettingsView> {
+        return { mutedSpecies: this.mutedSpecies(), seenAlertModes: this.seenAlertModes(), seenCheckerModes: this.checkerModes(), heardNotify: this.db.getSetting('heardNotify', 'new_only') === 'never' ? 'never' : 'new_only' };
     }
 
-    private async settingsPut(body: Record<string, unknown>): Promise<{ mutedSpecies: string[]; heardNotify: 'new_only' | 'never'; seenAlertModes: Record<string, SeenAlertMode> }> {
+    private async settingsPut(body: Record<string, unknown>): Promise<SettingsView> {
         if (body.seenAlertModes !== undefined) {
             const modes = body.seenAlertModes;
             if (!modes || typeof modes !== 'object' || Array.isArray(modes)
                 || Object.entries(modes).some(([id, mode]) => !id || !isSeenAlertMode(mode)))
                 throw Object.assign(new Error('seenAlertModes must map camera ids to all, named or off'), { status: 400 });
             this.db.setSetting('seenAlertModes', JSON.stringify(modes));
+        }
+        if (body.seenCheckerModes !== undefined) {
+            const modes = body.seenCheckerModes;
+            if (!modes || typeof modes !== 'object' || Array.isArray(modes)
+                || Object.entries(modes).some(([id, mode]) => !id || !isCheckerMode(mode)))
+                throw Object.assign(new Error('seenCheckerModes must map camera ids to auto or off'), { status: 400 });
+            this.db.setSetting('seenCheckerModes', JSON.stringify(modes));
+            // A camera set to Off holds nothing back and is no longer being proven: what it had is dropped, and Home Assistant's notice for it is cleared.
+            for (const notice of this.checker.reconcileModes(Date.now())) this.publishEvent('checker', notice);
         }
         if (body.mutedSpecies !== undefined) {
             if (!Array.isArray(body.mutedSpecies) || body.mutedSpecies.some(item => typeof item !== 'string'))
@@ -1115,7 +1208,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         const lastHeardAt = Number(this.db.getSetting('birdnetLastHeardAt', '0')) || null;
         const stats = this.db.correctionStats();
         const now = Date.now();
-        const counterItems = [...this.cameras.keys()].map(id => ({ id, ...this.db.cameraDailyStats(id, now), alerts: this.db.alertReviewStats(id, now - 30 * 86_400_000) }));
+        const counterItems = [...this.cameras.keys()].map(id => ({ id, ...this.db.cameraDailyStats(id, now), alerts: this.db.alertReviewStats(id, now - 30 * 86_400_000), checker: this.checker.summary(id, now) }));
         // What waits on something else (the detector, nvidia-smi, the disk) is asked together, not one after the other.
         const [detectorSettings, gpu, mediaBytes, databaseFiles] = await Promise.all([
             detector.getSettings?.().catch(() => [] as Setting[]) ?? [],
@@ -1408,11 +1501,11 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
                 if (parts[2] === 'correct') {
                     const body = parseJsonBody(request.body);
                     if (typeof body.species !== 'string') throw Object.assign(new Error('species is required'), { status: 400 });
-                    jsonReply(response, 200, visitPayload(await this.correctVisit(id, body.species), this.db)); return;
+                    jsonReply(response, 200, visitPayload(this.correctVisit(id, body.species, parseCropRevision(body)), this.db)); return;
                 }
                 if (parts[2] === 'confirm') {
                     const body = parseJsonBody(request.body);
-                    jsonReply(response, 200, visitPayload(await this.confirmVisit(id, body.also_heard === true), this.db)); return;
+                    jsonReply(response, 200, visitPayload(this.confirmVisit(id, body.also_heard === true, parseCropRevision(body)), this.db)); return;
                 }
                 if (parts[2] === 'undo') { jsonReply(response, 200, visitPayload(this.undoVisit(id), this.db)); return; }
                 if (parts[2] === 'models') { jsonReply(response, 200, this.recordModels(id, parseJsonBody(request.body))); return; }
@@ -1439,6 +1532,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         this.clipTimer = setInterval(() => { void this.pollClips().catch(error => this.console.warn(`Clip maintenance failed: ${String(error)}`)); }, CLIP_POLL_MS);
         this.healthTimer = setInterval(() => { void this.refreshCameraStatus().catch(error => this.console.warn(`Camera status refresh failed: ${String(error)}`)); }, 30_000);
         this.heardTimer = setInterval(() => this.heard?.flush(Date.now()), 1_000);
+        this.checkerTimer = setInterval(() => { if (!this.released) void this.checker.tick(Date.now()).catch(error => this.console.warn(`The alert checker's background pass failed: ${String(error)}`)); }, CHECKER_TICK_MS);
         this.scheduleMaintenance();
         this.backfillTimer = setTimeout(() => { void this.recoverMissingClips('startup'); }, BACKFILL_STARTUP_DELAY_MS);
         this.alignTimer = setTimeout(() => { void this.alignUnaligned(); }, ALIGN_STARTUP_DELAY_MS);
@@ -1451,6 +1545,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         this.maintenanceTimer = setTimeout(async () => {
             try {
                 await this.db.prune(Date.now(), this.mediaDirs?.root ?? this.baseDir, MEDIA_BUDGET_BYTES);
+                this.checker.maintain(Date.now());
             } catch (error) {
                 this.console.error(`Kestrel nightly storage maintenance failed: ${String(error)}`);
             }
@@ -1480,6 +1575,7 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
         if (this.clipTimer) clearInterval(this.clipTimer);
         if (this.healthTimer) clearInterval(this.healthTimer);
         clearInterval(this.heardTimer);
+        clearInterval(this.checkerTimer);
         if (this.maintenanceTimer) clearTimeout(this.maintenanceTimer);
         clearTimeout(this.backfillTimer);
         clearTimeout(this.alignTimer);

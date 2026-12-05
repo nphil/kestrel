@@ -2,7 +2,7 @@ import { BASE_CSS, type LuCloseDetail } from "lucent-ha";
 import { LitElement, css, html, nothing, type PropertyValues } from "lit";
 import { api } from "../api.ts";
 import { birdnetFailure } from "../format.ts";
-import type { Camera, HomeAssistant, RangeFilter, SeenAlertMode } from "../types.ts";
+import type { Camera, HomeAssistant, RangeFilter, SeenAlertMode, SeenCheckerMode } from "../types.ts";
 import "./kestrel-clip-storage.ts";
 import "./kestrel-recording-retention.ts";
 
@@ -28,6 +28,14 @@ const ALERT_ABOUT: Record<SeenAlertMode, string> = {
   named: "Only visits Kestrel could name. Unidentified animals are recorded but stay quiet.",
   off: "Visits are recorded, but this camera never notifies.",
 };
+const CHECKER_OPTIONS: { value: SeenCheckerMode; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "off", label: "Off" },
+];
+const CHECKER_ABOUT: Record<SeenCheckerMode, string> = {
+  auto: "Kestrel learns from your answers which alerts on this camera are false alarms, tests itself on new alerts, and only then holds them back. Held alerts stay in the check-up, and it switches itself off if it ever holds back a real animal.",
+  off: "Nothing is held back by the checker on this camera.",
+};
 
 const percent = (threshold: number): string => `${Math.round(threshold * 1000) / 10}%`;
 
@@ -48,6 +56,7 @@ export class KestrelSettingsSheet extends LitElement {
     _modes: { state: true },
     _modesError: { state: true },
     _modesSaving: { state: true },
+    _checkerModes: { state: true },
   };
 
   declare hass: HomeAssistant | undefined;
@@ -66,6 +75,8 @@ export class KestrelSettingsSheet extends LitElement {
   declare _modes: Record<string, SeenAlertMode> | null;
   declare _modesError: string;
   declare _modesSaving: boolean;
+  /** Saved per-camera alert checker modes; null until read (or when the plugin predates the checker, which then has no control to show). */
+  declare _checkerModes: Record<string, SeenCheckerMode> | null;
 
   private _recheckTimer = 0;
   private _generation = 0;
@@ -81,6 +92,7 @@ export class KestrelSettingsSheet extends LitElement {
     this._saveError = "";
     this.cameras = [];
     this._modes = null;
+    this._checkerModes = null;
     this._modesError = "";
     this._modesSaving = false;
   }
@@ -123,7 +135,7 @@ export class KestrelSettingsSheet extends LitElement {
   private async _loadModes(hass: HomeAssistant, generation: number): Promise<void> {
     try {
       const settings = await api.settings(hass);
-      if (generation === this._generation) { this._modes = settings.seenAlertModes ?? {}; this._modesError = ""; }
+      if (generation === this._generation) { this._modes = settings.seenAlertModes ?? {}; this._checkerModes = settings.seenCheckerModes ?? null; this._modesError = ""; }
     } catch {
       if (generation === this._generation) this._modesError = "Kestrel couldn't read the camera alert settings.";
     }
@@ -149,15 +161,39 @@ export class KestrelSettingsSheet extends LitElement {
     } finally { this._modesSaving = false; }
   }
 
+  private async _chooseChecker(cameraId: string, event: CustomEvent<{ value: string }>): Promise<void> {
+    event.stopPropagation();
+    const hass = this.hass;
+    const before = this._checkerModes;
+    const mode = event.detail.value as SeenCheckerMode;
+    if (!hass || !before || this._modesSaving || !CHECKER_OPTIONS.some((option) => option.value === mode)) return;
+    if ((before[cameraId] ?? "auto") === mode) return;
+    const next = { ...before, [cameraId]: mode };
+    this._checkerModes = next;
+    this._modesSaving = true;
+    this._modesError = "";
+    try {
+      const saved = await api.setSettings(hass, { seenCheckerModes: next });
+      this._checkerModes = saved.seenCheckerModes ?? next;
+    } catch {
+      this._checkerModes = before;
+      this._modesError = "The alert checker setting couldn't be saved. Nothing was changed.";
+    } finally { this._modesSaving = false; }
+  }
+
   private _renderAlerts() {
     const cameras = this.cameras.filter((camera) => camera.wildlife);
     if (!cameras.length) return html`<p class="note">No wildlife cameras yet.</p>`;
     if (!this._modes) return this._modesError ? html`<p class="problem" role="alert"><ha-icon .icon=${"mdi:alert-circle-outline"}></ha-icon><span>${this._modesError}</span></p>` : html`<kestrel-lu-state kind="loading" variant="text" count="2" heading="Reading alert settings"></kestrel-lu-state>`;
     return html`${cameras.map((camera) => {
       const mode = this._modes?.[String(camera.id)] ?? "all";
+      const checker = this._checkerModes?.[String(camera.id)] ?? "auto";
       return html`<div class="camera"><span class="name">${camera.name}</span>
         <kestrel-lu-segmented .label=${`${camera.name} alerts`} .options=${ALERT_OPTIONS} .value=${mode} ?disabled=${this._modesSaving} @lu-change=${(event: CustomEvent<{ value: string }>) => this._chooseMode(String(camera.id), event)}></kestrel-lu-segmented>
-        <p class="about">${ALERT_ABOUT[mode]}</p></div>`;
+        <p class="about">${ALERT_ABOUT[mode]}</p>
+        ${this._checkerModes ? html`<span class="sub">Alert checker</span>
+          <kestrel-lu-segmented .label=${`${camera.name} alert checker`} .options=${CHECKER_OPTIONS} .value=${checker} ?disabled=${this._modesSaving} @lu-change=${(event: CustomEvent<{ value: string }>) => this._chooseChecker(String(camera.id), event)}></kestrel-lu-segmented>
+          <p class="about">${CHECKER_ABOUT[checker]}</p>` : nothing}</div>`;
     })}
       ${this._modesError ? html`<p class="problem" role="alert"><ha-icon .icon=${"mdi:alert-circle-outline"}></ha-icon><span>${this._modesError}</span></p>` : nothing}`;
   }
@@ -247,6 +283,7 @@ export class KestrelSettingsSheet extends LitElement {
     .problem ha-icon { flex: none; --mdc-icon-size: 20px; }
     .camera { margin-top: var(--lu-space-4); }
     .name { display: block; margin-bottom: var(--lu-space-2); font-size: var(--lu-type-label); font-weight: 600; }
+    .sub { display: block; margin: var(--lu-space-4) 0 var(--lu-space-2); color: var(--lu-ink-2); font-size: var(--lu-type-label); font-weight: 600; }
     .alerts, .recordings, .clips { margin-top: var(--lu-space-6); padding-top: var(--lu-space-5); border-top: 1px solid var(--lu-edge); }
   `];
 

@@ -345,6 +345,7 @@ export function mergeSeenDetection(ports: SeenMergePorts, target: Visit, incomin
         usual: plan.speciesChanged ? ports.usualSuggestions(target.camera.id, plan.species) : [],
         detectionLabel: plan.detectionLabel,
         muted: plan.speciesChanged ? ports.isMuted(plan.species) : target.muted,
+        replaceMedia: plan.replaceMedia,
     });
     return updated ? { visit: updated, plan, changed: true } : { visit: target, plan, changed: false };
 }

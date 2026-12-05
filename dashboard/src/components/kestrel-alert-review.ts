@@ -1,6 +1,6 @@
 import { BASE_CSS, type ToastOptions } from "lucent-ha";
 import { LitElement, css, html, nothing, type PropertyValues } from "lit";
-import { api, asVisit, visitCrop, visitPage, visitSnapshot } from "../api.ts";
+import { api, asVisit, isStalePicture, visitCrop, visitPage, visitSnapshot } from "../api.ts";
 import { answerForKey, answerForSwipe, canSayRight, isConfirmable, type ReviewAnswer } from "../alert-review.ts";
 import { ago } from "../format.ts";
 import type { HomeAssistant, Visit } from "../types.ts";
@@ -123,10 +123,15 @@ export class KestrelAlertReview extends LitElement {
     }
     this._busy = true;
     try {
-      if (answer === "right") await api.confirm(this.hass, visit.id);
-      else await api.correct(this.hass, visit.id, answer === "animal" ? UNIDENTIFIED : answer === "change" ? (species as string) : answer);
-    } catch {
+      if (answer === "right") await api.confirm(this.hass, visit.id, false, visit.cropRevision);
+      else await api.correct(this.hass, visit.id, answer === "animal" ? UNIDENTIFIED : answer === "change" ? (species as string) : answer, visit.cropRevision);
+    } catch (error) {
       this._busy = false;
+      if (isStalePicture(error)) {
+        void this._showAgain(visit.id);
+        this._say({ message: "The picture changed while you were answering. It was refreshed, so look and answer again.", kind: "error", durationMs: 6000 });
+        return;
+      }
       this._say({ message: "That answer wasn't saved. Try again.", kind: "error", durationMs: 5000 });
       return;
     }
@@ -136,6 +141,17 @@ export class KestrelAlertReview extends LitElement {
     this._say({ message, kind: "success", actionLabel: "Undo", onAction: () => void this._undo(visit), durationMs: 10_000 });
     this._emit("saved");
     if (this._queue.filter((item) => !this._skipped.has(item.id)).length <= REFILL_AT) void this._refill();
+  }
+
+  /** The card as the server has it now: the answer was refused because its picture was replaced after it was loaded. */
+  private async _showAgain(visitId: string): Promise<void> {
+    if (!this.hass) return;
+    try {
+      const fresh = asVisit(await api.visit(this.hass, visitId));
+      if (fresh) this._queue = this._queue.map((item) => item.id === visitId ? { ...fresh, seenAlert: item.seenAlert } : item);
+    } catch {
+      // The next refill shows the visit as it is by then.
+    }
   }
 
   private async _undo(visit: Visit): Promise<void> {

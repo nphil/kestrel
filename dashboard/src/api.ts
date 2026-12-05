@@ -1,5 +1,5 @@
 import { readDetections } from "./detections.ts";
-import { pathOf, stableUrl } from "./urls.ts";
+import { forgetStableUrl, pathOf, stableUrl } from "./urls.ts";
 import { Lru } from "./lru.ts";
 import { keptRecording } from "./keep.ts";
 import { recordingRetention } from "./retention.ts";
@@ -16,8 +16,9 @@ export const api = {
   visits: (hass: HomeAssistant, query: VisitQuery = {}) => callWS<VisitPage>(hass, "kestrel/visits", query as Record<string, unknown>),
   // Never asks the server about a visit without an id: the command would be rejected and logged.
   visit: (hass: HomeAssistant, visitId: string) => visitId ? callWS<Visit>(hass, "kestrel/visit", { visit_id: visitId }) : Promise.reject(new Error("A visit id is required")),
-  correct: (hass: HomeAssistant, visitId: string, species: string) => callWS<unknown>(hass, "kestrel/visit/correct", { visit_id: visitId, species }),
-  confirm: (hass: HomeAssistant, visitId: string, alsoHeard = false) => callWS<unknown>(hass, "kestrel/visit/confirm", { visit_id: visitId, ...(alsoHeard ? { also_heard: true } : {}) }),
+  /** `cropRevision` is the picture revision the person looked at (`Visit.cropRevision`): the server refuses an answer about a picture that has since been replaced. */
+  correct: (hass: HomeAssistant, visitId: string, species: string, cropRevision?: number) => callWS<unknown>(hass, "kestrel/visit/correct", { visit_id: visitId, species, ...(cropRevision === undefined ? {} : { crop_revision: cropRevision }) }),
+  confirm: (hass: HomeAssistant, visitId: string, alsoHeard = false, cropRevision?: number) => callWS<unknown>(hass, "kestrel/visit/confirm", { visit_id: visitId, ...(alsoHeard ? { also_heard: true } : {}), ...(cropRevision === undefined ? {} : { crop_revision: cropRevision }) }),
   undo: (hass: HomeAssistant, visitId: string) => callWS<unknown>(hass, "kestrel/visit/undo", { visit_id: visitId }),
   review: (hass: HomeAssistant, alerts?: { cameraId?: string | null }) => callWS<VisitPage | Visit[]>(hass, "kestrel/review", alerts ? { scope: "camera_alerts", ...(alerts.cameraId ? { camera_id: alerts.cameraId } : {}) } : {}),
   /** `period` narrows the list (and its counts) to a stretch of time; without one, or with "all", the answer is the whole list as it always was. */
@@ -60,6 +61,11 @@ export function isNotFound(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "not_found";
 }
 
+/** True when the server refused an answer because the picture it was about has been replaced (or is being replaced): the visit must be shown again before it is answered. */
+export function isStalePicture(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "conflict";
+}
+
 const count = (value: unknown): number => typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
 const clipTotals = (value: unknown): ClipTotals => {
   const raw = value && typeof value === "object" ? value as Record<string, unknown> : {};
@@ -83,9 +89,18 @@ export function asArray<T>(value: unknown, key = "items"): T[] {
   return [];
 }
 
+/** The picture revision last seen for each visit: when it moves on, the photo behind the same link has changed. */
+const pictureRevisions = new Lru<string, number>(2000);
+
 /** Keeps a visit's picture, clip and recording links the same from one response to the next (see urls.ts), and lets its detector track (`detections`) through
- * only as far as it can be drawn (see detections.ts): a damaged track is dropped, never passed on. */
+ * only as far as it can be drawn (see detections.ts): a damaged track is dropped, never passed on. A picture that was replaced keeps its link but not its
+ * contents, so its kept links are let go first and the new response's links are used. */
 function steadyVisit(visit: Visit): Visit {
+  if (typeof visit.cropRevision === "number") {
+    const before = pictureRevisions.get(visit.id);
+    if (before !== undefined && before !== visit.cropRevision) { forgetStableUrl(visit.snapshot); forgetStableUrl(visit.crop); }
+    pictureRevisions.set(visit.id, visit.cropRevision);
+  }
   if (visit.snapshot) visit.snapshot = stableUrl(visit.snapshot) as string;
   if (visit.crop) visit.crop = stableUrl(visit.crop) as string;
   if (visit.audio) visit.audio = stableUrl(visit.audio) as string;
