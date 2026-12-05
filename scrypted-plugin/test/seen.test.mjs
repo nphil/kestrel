@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { linkSeenAndHeard } from '../src/link.ts';
 import { parseLongPollTimeoutMs } from '../src/longpoll.ts';
-import { KeyedQueue, SAME_MOMENT_WINDOW_MS, SameMomentTracker, clipCoversVisitStart, decideSeenCommit, mergeSeenDetection, planSeenMerge } from '../src/seen.ts';
+import { KeyedQueue, SAME_MOMENT_WINDOW_MS, SameMomentTracker, clipCoversVisitStart, decideSeenAlert, decideSeenCommit, isSeenAlertMode, mergeSeenDetection, planSeenMerge } from '../src/seen.ts';
 import { KestrelStore } from '../src/store.ts';
 
 // --- The raccoon incident (Front Door, 2026-10-01 04:45 EDT), with its real numbers --------------
@@ -550,4 +550,55 @@ test('the label score is stored with the visit and follows the winning detection
         assert.equal(store.getVisit(first.visit.id).labelScore, 0.995, 'persisted');
         assert.deepEqual(second.visit.suggestions.filter(item => item.why === 'model'), [{ species: 'Southern Flying Squirrel', why: 'model' }]);
     });
+});
+
+// --- the camera alert decision (plan A) ---------------------------------------------------------
+
+test('the alert decision: muted, then camera off, then Named-only with an unidentified animal, then allowed', () => {
+    const U = 'Unidentified animal';
+    assert.deepEqual(decideSeenAlert('all', false, 'Fox'), { allowed: true, reason: 'allowed' });
+    assert.deepEqual(decideSeenAlert('all', false, U), { allowed: true, reason: 'allowed' });
+    assert.deepEqual(decideSeenAlert('named', false, 'Fox'), { allowed: true, reason: 'allowed' });
+    assert.deepEqual(decideSeenAlert('named', false, U), { allowed: false, reason: 'unnamed' });
+    assert.deepEqual(decideSeenAlert('off', false, 'Fox'), { allowed: false, reason: 'camera_off' });
+    assert.deepEqual(decideSeenAlert('off', true, 'Fox'), { allowed: false, reason: 'muted' });
+    assert.deepEqual(decideSeenAlert('named', true, U), { allowed: false, reason: 'muted' });
+    assert.equal(isSeenAlertMode('named') && !isSeenAlertMode('none') && !isSeenAlertMode(undefined), true);
+});
+
+test('create, save, reload and event: the emitted notify is the decision, and a merge never flips or re-emits it', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'kestrel-alert-flow-'));
+    const store = new KestrelStore(join(directory, 'kestrel.sqlite'));
+    try {
+        const events = [];
+        const U = 'Unidentified animal';
+        const create = (id, species, mode, startedAt, muted = false) => {
+            const visit = seenVisit(id, species, 0.8, startedAt, { camera: BACKYARD });
+            visit.seenAlert = decideSeenAlert(mode, muted, species);
+            visit.notify = visit.seenAlert.allowed;
+            store.saveVisit(visit, { detectionLabel: species });
+            const saved = store.getVisit(id);
+            events.push(['visit_new', id, saved.notify]);
+            return saved;
+        };
+        assert.equal(create('a', 'Fox', 'all', H).notify, true);
+        assert.equal(create('b', U, 'named', H + 3_600_000).notify, false);
+        assert.equal(create('c', 'Fox', 'off', H + 7_200_000).notify, false);
+        assert.equal(create('d', 'Raccoon', 'all', H + 10_800_000, true).notify, false);
+        // A restart: nothing is re-derived from the store, so the reloaded rows still say the same.
+        assert.deepEqual(['a', 'b', 'c', 'd'].map(id => store.getVisit(id).notify), [true, false, false, false]);
+        // The unnamed visit later merges with a named detection: still held, and only a visit_updated.
+        const tracker = new SameMomentTracker();
+        tracker.remember('88', 'b', H + 3_600_000);
+        const ports = { store, tracker, groupFor: () => 'mammal', usualSuggestions: () => [], isMuted: () => false };
+        const result = mergeSeenDetection(ports, store.getVisit('b'), { species: 'Fox', score: 0.95, labelScore: 0.9, startedAt: H + 3_600_500, status: 'auto', detectionLabel: 'Fox' });
+        assert.equal(result.changed, true);
+        assert.equal(result.visit.species, 'Fox');
+        assert.equal(result.visit.notify, false);
+        assert.deepEqual(result.visit.seenAlert, { allowed: false, reason: 'unnamed' });
+        assert.deepEqual(events.filter(event => event[1] === 'b'), [['visit_new', 'b', false]]);
+    } finally {
+        store.close();
+        await rm(directory, { recursive: true, force: true });
+    }
 });

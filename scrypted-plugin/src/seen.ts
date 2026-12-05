@@ -13,7 +13,7 @@
 
 import { join } from 'node:path';
 import type { FoundClip } from './clips';
-import type { SeenMergeUpdate, Visit, VisitGroup } from './store';
+import type { SeenAlert, SeenMergeUpdate, Visit, VisitGroup } from './store';
 
 export const SAME_MOMENT_WINDOW_MS = 5_000;
 // Events Recorder starts a clip a moment AFTER the detection that triggered it (555 ms in the

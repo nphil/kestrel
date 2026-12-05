@@ -181,7 +181,7 @@ export class KestrelSettingsSheet extends LitElement {
   `];
 
   render() {
-    return html`<kestrel-lu-sheet .open=${this.open} .history=${this.history} engine="native" layer="settings" heading="Settings" subheading="Listening, bird recordings and saved clips" @lu-close=${this._onClose}>
+    return html`<kestrel-lu-sheet .open=${this.open} .history=${this.history} engine="native" layer="settings" heading="Settings" subheading="Camera alerts, listening, recordings and saved clips" @lu-close=${this._onClose}>
       <section>
         <h3>Local species filter</h3>
         <p class="intro">BirdNET-Go only reports a sound if that species is likely near you at this time of year. A stricter filter means fewer wrong guesses, but rarer visitors are more likely to be missed.</p>

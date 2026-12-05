@@ -875,3 +875,80 @@ test('a species sheet asks for one species: its entry is exactly the list\'s ent
         await rm(directory, { recursive: true, force: true });
     }
 });
+
+// --- the camera alert decision (plan A) ---------------------------------------------------------
+
+test('a new seen visit keeps the alert decision it was created with, however it is reloaded', async () => {
+    await withStore(store => {
+        const held = { ...makeVisit('held', 'Fox', 0.9, 1_000), seenAlert: { allowed: false, reason: 'camera_off' }, notify: true };
+        const sent = { ...makeVisit('sent', 'Fox', 0.9, 2_000), seenAlert: { allowed: true, reason: 'allowed' }, notify: false, muted: true };
+        store.saveVisit(held);
+        store.saveVisit(sent);
+        assert.equal(store.getVisit('held').notify, false, 'a held visit is not announced just because it is a seen visit');
+        assert.deepEqual(store.getVisit('held').seenAlert, { allowed: false, reason: 'camera_off' });
+        assert.equal(store.getVisit('sent').notify, true, 'muting the species later does not flip what was sent');
+    });
+});
+
+test('an old seen row without seenAlert keeps the muted fallback; heard is unchanged', async () => {
+    await withStore(store => {
+        store.saveVisit(makeVisit('old', 'Fox', 0.9, 1_000));
+        store.saveVisit({ ...makeVisit('old-muted', 'Fox', 0.9, 2_000), muted: true });
+        store.saveVisit({ ...makeHeardVisit('heard', 'Barred Owl', 3_000), firstEver: true });
+        assert.equal(store.getVisit('old').notify, true);
+        assert.equal(store.getVisit('old').seenAlert, undefined);
+        assert.equal(store.getVisit('old-muted').notify, false);
+        assert.equal(store.getVisit('heard').notify, true);
+    });
+});
+
+test('a legacy learned not_animal row never notifies, is not a species and is in the review list', async () => {
+    await withStore(store => {
+        store.saveVisit({ ...makeVisit('ghost', 'not_animal', 0.9, 1_000), status: 'learned', grp: 'unknown' });
+        store.saveVisit(makeVisit('real', 'Fox', 0.9, 2_000));
+        assert.equal(store.getVisit('ghost').notify, false);
+        assert.equal(store.hasSpecies('not_animal'), false);
+        assert.deepEqual(store.listReview().map(visit => visit.id), ['ghost']);
+    });
+});
+
+test('merge, correction and undo saves never flip or drop the stored alert decision', async () => {
+    await withStore(store => {
+        const visit = { ...makeVisit('v', 'Unidentified animal', 0.5, 1_000), seenAlert: { allowed: false, reason: 'unnamed' }, notify: false };
+        store.saveVisit(visit, { detectionLabel: 'Unidentified animal' });
+        const merged = store.applySeenMerge('v', { species: 'Fox', speciesChanged: true, grp: 'mammal', status: 'auto', score: 0.9, labelScore: 0.8,
+            startedAt: 900, suggestions: [], usual: [], detectionLabel: 'Fox', muted: false });
+        assert.deepEqual(merged.seenAlert, { allowed: false, reason: 'unnamed' });
+        assert.equal(merged.notify, false, 'a better label arriving in the merge does not turn the alert on');
+        const corrected = { ...merged, species: 'Gray Fox', status: 'corrected', notify: true };
+        store.saveVisit(corrected, { undoData: JSON.stringify(merged) });
+        assert.equal(store.getVisit('v').notify, false);
+        store.saveVisit({ ...store.getVisit('v'), species: merged.species, status: merged.status, notify: merged.notify });
+        assert.deepEqual(store.getVisit('v').seenAlert, { allowed: false, reason: 'unnamed' });
+        assert.equal(store.getVisit('v').notify, false);
+    });
+});
+
+test('learning examples are one per visit (the latest correction), never a sentinel, and undo removes them', async () => {
+    await withStore(store => {
+        const examples = () => store.learningExamples('88', 'Unidentified animal');
+        const add = (visit, to) => {
+            const id = store.recordCorrection({ ...visit, species: to }, 'Unidentified animal', to, false, null, null);
+            store.addEmbedding(id, '88', 'Unidentified animal', to, Buffer.from([1, 2, 3, 4]));
+            return id;
+        };
+        const a = makeVisit('a', 'Unidentified animal', 0.5, 1_000);
+        const b = makeVisit('b', 'Unidentified animal', 0.5, 2_000);
+        store.saveVisit(a); store.saveVisit(b);
+        add(a, 'Raccoon'); add(a, 'Raccoon'); add(a, 'Raccoon');
+        assert.equal(examples().length, 1, 'three edits of one visit are one example');
+        add(b, 'Raccoon');
+        assert.equal(examples().length, 2);
+        const latest = add(b, 'not_animal');
+        assert.deepEqual(examples().map(item => item.to), ['Raccoon'], 'a later not-an-animal verdict replaces the species example and is not itself an example');
+        store.deleteCorrection(latest);
+        assert.equal(examples().length, 2, 'undo brings the earlier correction back');
+        add(a, 'unknown'); add(a, 'Unidentified animal');
+        assert.equal(examples().length, 1);
+    });
+});

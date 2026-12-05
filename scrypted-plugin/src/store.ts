@@ -308,7 +308,7 @@ const SEASON_CARRYOVER_MS = 30 * DAY_MS;
 // The species sheet charts this many days of counts.
 const PER_DAY_COUNT = 30;
 // The visits the species list counts: named animals, minus the heard calls that do not count yet (COUNTS_SQL).
-const SPECIES_ROWS_SQL = `status NOT IN ('not_animal','unknown') AND species NOT IN ('Unidentified animal','unknown') AND ${COUNTS_SQL}`;
+const SPECIES_ROWS_SQL = `status NOT IN ('not_animal','unknown') AND species NOT IN ('Unidentified animal','unknown','not_animal') AND ${COUNTS_SQL}`;
 
 interface SpeciesRow { species: string; grp: VisitGroup; kind: VisitKind; started_at: number; camera_id: string }
 interface HighlightRow { id: string; species: string; grp: VisitGroup; kind: VisitKind; started_at: number }
@@ -898,7 +898,7 @@ export class KestrelStore {
     // only Possible or Check does not answer it (see COUNTS_SQL). Species whose visits were purged (purgeHeardBefore)
     // stay known, so a fresh start does not make every bird "new" again.
     hasSpecies(species: string): boolean {
-        return !!this.db.prepare(`SELECT 1 FROM visits WHERE species=? AND status NOT IN ('not_animal','unknown') AND ${COUNTS_SQL} LIMIT 1`).get(species)
+        return !!this.db.prepare(`SELECT 1 FROM visits WHERE species=? AND status NOT IN ('not_animal','unknown') AND species<>'not_animal' AND ${COUNTS_SQL} LIMIT 1`).get(species)
             || !!this.db.prepare('SELECT 1 FROM known_species WHERE species=?').get(species);
     }
 
@@ -991,7 +991,7 @@ export class KestrelStore {
                 ON CONFLICT(species) DO UPDATE SET first_at=MIN(first_at,excluded.first_at)`);
             const now = Date.now();
             for (const row of rows) {
-                if (row.status === 'not_animal' || row.status === 'unknown' || !counts(row)) continue;
+                if (row.status === 'not_animal' || row.status === 'unknown' || row.species === 'not_animal' || !counts(row)) continue;
                 remember.run(row.species, row.started_at, now);
             }
             this.db.prepare("DELETE FROM visits WHERE kind='heard' AND started_at<?").run(before);

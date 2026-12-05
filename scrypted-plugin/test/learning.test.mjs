@@ -24,3 +24,8 @@ test('uses a conservative cosine threshold and accepts a score exactly at the th
     const different = new Float32Array([0, 1, 0]);
     assert.equal(chooseLearnedLabel('88', 'Unidentified animal', vector, examples(3, { embedding: different }), 3, 0.9), undefined);
 });
+
+test('never learns not_animal, unknown or Unidentified animal as a species', () => {
+    for (const to of ['not_animal', 'unknown', 'Unidentified animal'])
+        assert.equal(chooseLearnedLabel('88', 'Raccoon', vector, examples(5, { from: 'Raccoon', to })), undefined, to);
+});
