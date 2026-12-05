@@ -256,6 +256,18 @@ export async function findEventsRecorderClip(ports: EventsLookupPorts, cameraId:
     return undefined;
 }
 
+// --- The camera alert decision ------------------------------------------------------------------
+export type SeenAlertMode = 'all' | 'named' | 'off';
+export const isSeenAlertMode = (value: unknown): value is SeenAlertMode => value === 'all' || value === 'named' || value === 'off';
+
+// Made once for a new seen visit. Precedence: muted species, camera off, Named-only with an unidentified animal, then allowed.
+export function decideSeenAlert(mode: SeenAlertMode, muted: boolean, species: string): SeenAlert {
+    if (muted) return { allowed: false, reason: 'muted' };
+    if (mode === 'off') return { allowed: false, reason: 'camera_off' };
+    if (mode === 'named' && species === UNIDENTIFIED_ANIMAL) return { allowed: false, reason: 'unnamed' };
+    return { allowed: true, reason: 'allowed' };
+}
+
 // --- Committing a detection -------------------------------------------------------------------
 // main.ts runs decideSeenCommit and then mergeSeenDetection for every animal detection that has a
 // label (or has waited out the unidentified grace period). The unit tests call these same
