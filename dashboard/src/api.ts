@@ -34,7 +34,7 @@ export const api = {
   labels: (hass: HomeAssistant) => callWS<unknown>(hass, "kestrel/labels"),
   health: (hass: HomeAssistant) => callWS<Health>(hass, "kestrel/health"),
   settings: (hass: HomeAssistant) => callWS<Settings>(hass, "kestrel/settings/get"),
-  setSettings: (hass: HomeAssistant, settings: Settings) => callWS<Settings>(hass, "kestrel/settings/set", { settings }),
+  setSettings: (hass: HomeAssistant, settings: Partial<Settings>) => callWS<Settings>(hass, "kestrel/settings/set", { settings }),
   rangeFilter: (hass: HomeAssistant) => callWS<RangeFilter>(hass, "kestrel/range_filter/get"),
   setRangeFilter: (hass: HomeAssistant, threshold: number) => callWS<RangeFilter>(hass, "kestrel/range_filter/set", { threshold }),
   /** How long BirdNET-Go keeps its bird recordings, how full their storage is, and how many recordings are kept for good. */

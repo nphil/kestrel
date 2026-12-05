@@ -2,7 +2,7 @@ import { BASE_CSS, type LuCloseDetail } from "lucent-ha";
 import { LitElement, css, html, nothing, type PropertyValues } from "lit";
 import { api } from "../api.ts";
 import { birdnetFailure } from "../format.ts";
-import type { HomeAssistant, RangeFilter } from "../types.ts";
+import type { Camera, HomeAssistant, RangeFilter, SeenAlertMode } from "../types.ts";
 import "./kestrel-clip-storage.ts";
 import "./kestrel-recording-retention.ts";
 
@@ -17,6 +17,17 @@ const OPTIONS = STEPS.map((step) => ({ value: String(step.threshold), label: ste
 /** BirdNET-Go rebuilds its list in the background; while it has not finished, look again every few seconds, a few times. */
 const RECHECK_MS = 3000;
 const RECHECKS = 5;
+
+const ALERT_OPTIONS: { value: SeenAlertMode; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "named", label: "Named only" },
+  { value: "off", label: "Off" },
+];
+const ALERT_ABOUT: Record<SeenAlertMode, string> = {
+  all: "Every new animal visit can notify.",
+  named: "Only visits Kestrel could name. Unidentified animals are recorded but stay quiet.",
+  off: "Visits are recorded, but this camera never notifies.",
+};
 
 const percent = (threshold: number): string => `${Math.round(threshold * 1000) / 10}%`;
 
@@ -33,6 +44,10 @@ export class KestrelSettingsSheet extends LitElement {
     _loadError: { state: true },
     _saving: { state: true },
     _saveError: { state: true },
+    cameras: { attribute: false },
+    _modes: { state: true },
+    _modesError: { state: true },
+    _modesSaving: { state: true },
   };
 
   declare hass: HomeAssistant | undefined;
@@ -45,6 +60,12 @@ export class KestrelSettingsSheet extends LitElement {
   /** The threshold being saved, or null. */
   declare _saving: number | null;
   declare _saveError: string;
+  /** The wildlife cameras the alert preference is offered for. */
+  declare cameras: Camera[];
+  /** Saved per-camera alert modes; null until read (or when the plugin predates the setting). */
+  declare _modes: Record<string, SeenAlertMode> | null;
+  declare _modesError: string;
+  declare _modesSaving: boolean;
 
   private _recheckTimer = 0;
   private _generation = 0;
@@ -58,6 +79,10 @@ export class KestrelSettingsSheet extends LitElement {
     this._loadError = "";
     this._saving = null;
     this._saveError = "";
+    this.cameras = [];
+    this._modes = null;
+    this._modesError = "";
+    this._modesSaving = false;
   }
 
   disconnectedCallback(): void {
@@ -82,6 +107,7 @@ export class KestrelSettingsSheet extends LitElement {
     this._loading = true;
     this._loadError = "";
     this._saveError = "";
+    void this._loadModes(hass, generation);
     try {
       const filter = await api.rangeFilter(hass);
       if (generation !== this._generation) return;
@@ -92,6 +118,48 @@ export class KestrelSettingsSheet extends LitElement {
     } finally {
       if (generation === this._generation) this._loading = false;
     }
+  }
+
+  private async _loadModes(hass: HomeAssistant, generation: number): Promise<void> {
+    try {
+      const settings = await api.settings(hass);
+      if (generation === this._generation) { this._modes = settings.seenAlertModes ?? {}; this._modesError = ""; }
+    } catch {
+      if (generation === this._generation) this._modesError = "Kestrel couldn't read the camera alert settings.";
+    }
+  }
+
+  private async _chooseMode(cameraId: string, event: CustomEvent<{ value: string }>): Promise<void> {
+    event.stopPropagation();
+    const hass = this.hass;
+    const before = this._modes;
+    const mode = event.detail.value as SeenAlertMode;
+    if (!hass || !before || this._modesSaving || !ALERT_OPTIONS.some((option) => option.value === mode)) return;
+    if ((before[cameraId] ?? "all") === mode) return;
+    const next = { ...before, [cameraId]: mode };
+    this._modes = next;
+    this._modesSaving = true;
+    this._modesError = "";
+    try {
+      const saved = await api.setSettings(hass, { seenAlertModes: next });
+      this._modes = saved.seenAlertModes ?? next;
+    } catch {
+      this._modes = before;
+      this._modesError = "The alert setting couldn't be saved. Nothing was changed.";
+    } finally { this._modesSaving = false; }
+  }
+
+  private _renderAlerts() {
+    const cameras = this.cameras.filter((camera) => camera.wildlife);
+    if (!cameras.length) return html`<p class="note">No wildlife cameras yet.</p>`;
+    if (!this._modes) return this._modesError ? html`<p class="problem" role="alert"><ha-icon .icon=${"mdi:alert-circle-outline"}></ha-icon><span>${this._modesError}</span></p>` : html`<kestrel-lu-state kind="loading" variant="text" count="2" heading="Reading alert settings"></kestrel-lu-state>`;
+    return html`${cameras.map((camera) => {
+      const mode = this._modes?.[String(camera.id)] ?? "all";
+      return html`<div class="camera"><span class="name">${camera.name}</span>
+        <kestrel-lu-segmented .label=${`${camera.name} alerts`} .options=${ALERT_OPTIONS} .value=${mode} ?disabled=${this._modesSaving} @lu-change=${(event: CustomEvent<{ value: string }>) => this._chooseMode(String(camera.id), event)}></kestrel-lu-segmented>
+        <p class="about">${ALERT_ABOUT[mode]}</p></div>`;
+    })}
+      ${this._modesError ? html`<p class="problem" role="alert"><ha-icon .icon=${"mdi:alert-circle-outline"}></ha-icon><span>${this._modesError}</span></p>` : nothing}`;
   }
 
   private _recheckWhileRebuilding(filter: RangeFilter, done: number): void {
@@ -177,12 +245,19 @@ export class KestrelSettingsSheet extends LitElement {
     .note { margin-top: var(--lu-space-3); color: var(--lu-ink-3); font-size: var(--lu-type-caption); }
     .problem { display: flex; align-items: flex-start; gap: var(--lu-space-2); margin-top: var(--lu-space-3); color: var(--lu-danger); font-size: var(--lu-type-label); }
     .problem ha-icon { flex: none; --mdc-icon-size: 20px; }
-    .recordings, .clips { margin-top: var(--lu-space-6); padding-top: var(--lu-space-5); border-top: 1px solid var(--lu-edge); }
+    .camera { margin-top: var(--lu-space-4); }
+    .name { display: block; margin-bottom: var(--lu-space-2); font-size: var(--lu-type-label); font-weight: 600; }
+    .alerts, .recordings, .clips { margin-top: var(--lu-space-6); padding-top: var(--lu-space-5); border-top: 1px solid var(--lu-edge); }
   `];
 
   render() {
     return html`<kestrel-lu-sheet .open=${this.open} .history=${this.history} engine="native" layer="settings" heading="Settings" subheading="Camera alerts, listening, recordings and saved clips" @lu-close=${this._onClose}>
       <section>
+        <h3>Camera alerts</h3>
+        <p class="intro">Choose which new animal visits may send a notification. Visits and recordings are always kept, and a visit's alert is decided once when it is first seen.</p>
+        ${this._renderAlerts()}
+      </section>
+      <section class="alerts">
         <h3>Local species filter</h3>
         <p class="intro">BirdNET-Go only reports a sound if that species is likely near you at this time of year. A stricter filter means fewer wrong guesses, but rarer visitors are more likely to be missed.</p>
         ${this._renderBody()}

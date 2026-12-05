@@ -1548,7 +1548,7 @@ export class KestrelCameras extends LitElement {
 
   private _renderSettingsSheet() {
     if (!this._settingsMounted) return nothing;
-    return html`<kestrel-settings-sheet .hass=${this._hass} .open=${this._settingsOpen} .history=${this._isPanel} @close=${this._onSettingsClose}></kestrel-settings-sheet>`;
+    return html`<kestrel-settings-sheet .hass=${this._hass} .cameras=${this._cameras} .open=${this._settingsOpen} .history=${this._isPanel} @close=${this._onSettingsClose}></kestrel-settings-sheet>`;
   }
 
   // ---- drawing: the frame --------------------------------------------------------------------------------------------------------

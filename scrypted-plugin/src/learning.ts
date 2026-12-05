@@ -1,6 +1,9 @@
 export const LEARNING_MIN_CORRECTIONS = 3;
 export const LEARNING_COSINE_THRESHOLD = 0.9;
 
+// Not species: never a learned output, whatever the corrections say.
+const NOT_A_SPECIES: ReadonlySet<string> = new Set(['not_animal', 'unknown', 'Unidentified animal']);
+
 export interface LearningExample {
     cameraId: string;
     from: string;
@@ -42,7 +45,7 @@ export function chooseLearnedLabel(
 ): string | undefined {
     const groups = new Map<string, number[]>();
     for (const example of examples) {
-        if (example.cameraId !== cameraId || example.from !== from || !example.to || example.to === from)
+        if (example.cameraId !== cameraId || example.from !== from || !example.to || example.to === from || NOT_A_SPECIES.has(example.to))
             continue;
         const similarity = cosineSimilarity(query, example.embedding);
         if (similarity < -0.5)

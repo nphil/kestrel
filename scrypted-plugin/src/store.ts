@@ -24,6 +24,10 @@ export type TierWhy = 'strong' | 'repeated' | 'models_agree' | 'models_disagree'
 // `other` named a different one (the models disagree).
 export interface ModelCall { model: string; label: string; species: string; score: number | null; role: 'named' | 'agree' | 'other' }
 
+// The camera alert decision, made once when a new seen visit is created and never re-derived afterwards.
+export type SeenAlertReason = 'allowed' | 'muted' | 'camera_off' | 'unnamed';
+export interface SeenAlert { allowed: boolean; reason: SeenAlertReason }
+
 export interface Visit {
     id: string;
     camera: { id: string; name: string };
@@ -44,6 +48,8 @@ export interface Visit {
     firstEver: boolean;
     muted: boolean;
     notify: boolean;
+    // Set only on seen visits created after per-camera alert modes existed; `notify` of such a visit always equals `seenAlert.allowed`.
+    seenAlert?: SeenAlert;
     review?: boolean;
     // Heard visits recorded since the confidence layer (heard.ts); absent on older ones and on seen visits.
     tier?: Tier;
@@ -631,7 +637,8 @@ export class KestrelStore {
         visit.muted = !!row.muted;
         if (row.tier) visit.tier = row.tier;
         else delete visit.tier;
-        visit.notify = this.shouldNotify(visit);
+        // A new seen visit keeps the decision it was created with, whatever has changed since.
+        visit.notify = row.kind === 'seen' && visit.seenAlert ? visit.seenAlert.allowed : this.shouldNotify(visit);
         return visit;
     }
 
@@ -688,7 +695,8 @@ export class KestrelStore {
         if (visit.muted)
             return false;
         if (visit.kind === 'seen')
-            return true;
+            // The old 'learned not_animal' label was a bug: it is not an animal, so it never notifies.
+            return !(visit.status === 'learned' && visit.species === 'not_animal');
         // A call that is only Possible or Check is never announced; a person confirming or correcting it makes it count.
         return counts(visit) && this.getSetting('heardNotify', 'new_only') !== 'never' && visit.firstEver;
     }
@@ -1044,7 +1052,7 @@ export class KestrelStore {
     }
 
     listReview(): Visit[] {
-        return (this.db.prepare("SELECT * FROM visits WHERE review_flag=1 OR status='unknown' ORDER BY started_at DESC LIMIT 50").all() as unknown as RawVisit[]).map(row => this.decodeVisit(row));
+        return (this.db.prepare("SELECT * FROM visits WHERE review_flag=1 OR status='unknown' OR (status='learned' AND species='not_animal') ORDER BY started_at DESC LIMIT 50").all() as unknown as RawVisit[]).map(row => this.decodeVisit(row));
     }
 
     listPendingClips(before: number, limit = 100): RawVisit[] {
@@ -1356,7 +1364,13 @@ export class KestrelStore {
     }
 
     learningExamples(cameraId: string, from: string): { cameraId: string; from: string; to: string; embedding: Buffer }[] {
-        return (this.db.prepare('SELECT camera_id,from_label,to_label,embedding FROM embeddings WHERE camera_id=? AND from_label=? ORDER BY created_at DESC LIMIT ?')
+        // Only the latest correction of each visit counts (a repeat edit or a later confirmation replaces the earlier one), and
+        // 'not an animal', 'unknown' and 'Unidentified animal' are never a species to learn.
+        return (this.db.prepare(`SELECT e.camera_id,e.from_label,e.to_label,e.embedding FROM embeddings e
+            JOIN corrections c ON c.id=e.correction_id
+            WHERE e.camera_id=? AND e.from_label=? AND e.to_label NOT IN ('not_animal','unknown','Unidentified animal')
+              AND c.id=(SELECT MAX(id) FROM corrections WHERE visit_id=c.visit_id)
+            ORDER BY e.created_at DESC LIMIT ?`)
             .all(cameraId, from, MAX_EMBEDDINGS) as { camera_id: string; from_label: string; to_label: string; embedding: Uint8Array }[])
             .map(row => ({ cameraId: row.camera_id, from: row.from_label, to: row.to_label, embedding: Buffer.from(row.embedding) }));
     }

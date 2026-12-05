@@ -21,7 +21,8 @@ import { parseLongPollTimeoutMs } from './longpoll';
 import { captureDetection, captureLivePicture, classifyCrop, embedCrop, ensureMediaDirectories, saveCapture } from './media';
 import { commonnessFor } from './seasonal';
 import { SEASONAL_PRIOR } from './seasonal-prior';
-import { KeyedQueue, SameMomentTracker, UNIDENTIFIED_ANIMAL, decideSeenCommit, findEventsRecorderClip, mergeSeenDetection, normalizedTime } from './seen';
+import { KeyedQueue, SameMomentTracker, UNIDENTIFIED_ANIMAL, decideSeenAlert, decideSeenCommit, findEventsRecorderClip, isSeenAlertMode, mergeSeenDetection, normalizedTime } from './seen';
+import type { SeenAlertMode } from './seen';
 import { ALIGN_MIN_SAMPLES, KestrelStore, parseHighlightKind, parseSpeciesPeriod, type ClipSource, type EventItem, type EventsResponse, type PurgeResult, type Visit, type VisitGroup, type VisitKind, type VisitStatus } from './store';
 import { sdk } from './sdkFix';
 import { SPECIES_GROUPS } from './species-groups';
@@ -599,7 +600,9 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             clip: { state: 'pending', expectedReadyAt: pending.startedAt + CLIP_EXPECTED_DELAY_MS }, heard: null, audio: null,
             suggestions: this.suggestionsFor(camera.id, finalSpecies, detectionLabel), firstEver, muted: this.mutedSpecies().includes(finalSpecies), notify: false,
         };
-        visit.notify = !visit.muted;
+        // Decided once, here, and kept as it was sent whatever happens to the visit or the setting later.
+        visit.seenAlert = decideSeenAlert(this.seenAlertModes()[camera.id] ?? 'all', visit.muted, finalSpecies);
+        visit.notify = visit.seenAlert.allowed;
         this.db.saveVisit(visit, { detectionLabel, snapshotFile, cropFile });
         this.db.considerSpeciesBest(visit, snapshotFile, cropFile);
         this.sameMoment.remember(camera.id, id, pending.startedAt);
@@ -686,6 +689,14 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             .map(name => ({ species: name, why: 'usual' as const }));
     }
 
+
+    private seenAlertModes(): Record<string, SeenAlertMode> {
+        const stored = this.db.getJsonSetting<unknown>('seenAlertModes', {});
+        const modes: Record<string, SeenAlertMode> = {};
+        if (stored && typeof stored === 'object' && !Array.isArray(stored))
+            for (const [id, mode] of Object.entries(stored)) if (isSeenAlertMode(mode)) modes[id] = mode;
+        return modes;
+    }
 
     private mutedSpecies(): string[] {
         return this.db.getJsonSetting<string[]>('mutedSpecies', []);
@@ -1073,11 +1084,18 @@ class Kestrel extends ScryptedDeviceBase implements Settings, HttpRequestHandler
             if (name !== 'not_animal' && name !== 'unknown') this.db.recomputeFirstEverForSpecies(name);
     }
 
-    private async settingsGet(): Promise<{ mutedSpecies: string[]; heardNotify: 'new_only' | 'never' }> {
-        return { mutedSpecies: this.mutedSpecies(), heardNotify: this.db.getSetting('heardNotify', 'new_only') === 'never' ? 'never' : 'new_only' };
+    private async settingsGet(): Promise<{ mutedSpecies: string[]; heardNotify: 'new_only' | 'never'; seenAlertModes: Record<string, SeenAlertMode> }> {
+        return { mutedSpecies: this.mutedSpecies(), seenAlertModes: this.seenAlertModes(), heardNotify: this.db.getSetting('heardNotify', 'new_only') === 'never' ? 'never' : 'new_only' };
     }
 
-    private async settingsPut(body: Record<string, unknown>): Promise<{ mutedSpecies: string[]; heardNotify: 'new_only' | 'never' }> {
+    private async settingsPut(body: Record<string, unknown>): Promise<{ mutedSpecies: string[]; heardNotify: 'new_only' | 'never'; seenAlertModes: Record<string, SeenAlertMode> }> {
+        if (body.seenAlertModes !== undefined) {
+            const modes = body.seenAlertModes;
+            if (!modes || typeof modes !== 'object' || Array.isArray(modes)
+                || Object.entries(modes).some(([id, mode]) => !id || !isSeenAlertMode(mode)))
+                throw Object.assign(new Error('seenAlertModes must map camera ids to all, named or off'), { status: 400 });
+            this.db.setSetting('seenAlertModes', JSON.stringify(modes));
+        }
         if (body.mutedSpecies !== undefined) {
             if (!Array.isArray(body.mutedSpecies) || body.mutedSpecies.some(item => typeof item !== 'string'))
                 throw Object.assign(new Error('mutedSpecies must be a list of species names'), { status: 400 });

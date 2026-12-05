@@ -31,7 +31,9 @@ const createVisit = (): Visit => ({
 });
 let visit = createVisit();
 let previousVisit: Visit | null = null;
-let settings: Settings = { mutedSpecies: [], heardNotify: "new_only" };
+// The alert modes live in sessionStorage, so a reload shows what was saved (the real plugin keeps them in its database).
+const MODES_KEY = "kestrel-harness-alert-modes";
+let settings: Settings = { mutedSpecies: [], heardNotify: "new_only", seenAlertModes: JSON.parse(window.sessionStorage.getItem(MODES_KEY) ?? "{}") };
 let rangeFilter: RangeFilter = { threshold: 0.03, speciesCount: 150, latitude: 44.5, longitude: -76.5, updatedAt: "2026-10-03T06:00:00Z", rebuilding: false, canChange: true };
 // Kept recordings (`kestrel/recording/keep/get` and `/set`), by visit id. Harness setting `keep=none` means BirdNET-Go has nothing to lock for any recording; `keep=fail` makes a change fail.
 const keptRecordings = new Set<string>();
@@ -341,7 +343,7 @@ function answer(message: Record<string, unknown>): unknown {
     else if (type === "kestrel/labels") result = species.map((item) => item.species).concat(["House Finch", "Blue Jay", "Common Raccoon"]);
     else if (type === "kestrel/health") result = health;
     else if (type === "kestrel/settings/get") result = settings;
-    else if (type === "kestrel/settings/set") { settings = message.settings as Settings; result = settings; }
+    else if (type === "kestrel/settings/set") { settings = { ...settings, ...(message.settings as Partial<Settings>) }; window.sessionStorage.setItem(MODES_KEY, JSON.stringify(settings.seenAlertModes ?? {})); result = settings; }
     else if (type === "kestrel/range_filter/get") result = rangeFilter;
     else if (type === "kestrel/range_filter/set") {
       const threshold = Number(message.threshold);

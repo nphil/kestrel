@@ -170,9 +170,14 @@ export interface Health {
   corrections: { total: number; sinceRetrain: number };
 }
 
+/** What a camera's new animal visits may notify: every one, only those with a species name, or none. A camera with no entry is "all". */
+export type SeenAlertMode = "all" | "named" | "off";
+
 export interface Settings {
   mutedSpecies: string[];
   heardNotify: "new_only" | "never";
+  /** Per camera id; absent from a plugin that predates the setting. */
+  seenAlertModes?: Record<string, SeenAlertMode>;
 }
 
 /** BirdNET-Go's local species filter: how strict it is, and how many species that lets through where the microphone is. */
