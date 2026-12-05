@@ -33,7 +33,8 @@ let visit = createVisit();
 let previousVisit: Visit | null = null;
 // The alert modes live in sessionStorage, so a reload shows what was saved (the real plugin keeps them in its database).
 const MODES_KEY = "kestrel-harness-alert-modes";
-let settings: Settings = { mutedSpecies: [], heardNotify: "new_only", seenAlertModes: JSON.parse(window.sessionStorage.getItem(MODES_KEY) ?? "{}") };
+const CHECKER_KEY = "kestrel-harness-checker-modes";
+let settings: Settings = { mutedSpecies: [], heardNotify: "new_only", seenAlertModes: JSON.parse(window.sessionStorage.getItem(MODES_KEY) ?? "{}"), seenCheckerModes: JSON.parse(window.sessionStorage.getItem(CHECKER_KEY) ?? "{}") };
 let rangeFilter: RangeFilter = { threshold: 0.03, speciesCount: 150, latitude: 44.5, longitude: -76.5, updatedAt: "2026-10-03T06:00:00Z", rebuilding: false, canChange: true };
 // Kept recordings (`kestrel/recording/keep/get` and `/set`), by visit id. Harness setting `keep=none` means BirdNET-Go has nothing to lock for any recording; `keep=fail` makes a change fail.
 const keptRecordings = new Set<string>();
@@ -199,7 +200,7 @@ async function refreshBench(): Promise<void> {
     benchSpecies = state.species.map((item) => ({ ...item, first: iso(item.first), last: iso(item.last) }));
   } catch { /* no bench running: the page shows its fixtures only */ }
 }
-const health: Health = { detector: { name: "EVA Wildlife", provider: "ONNX", avgMs: 38, checksToday: 124 }, gpu: { usedMiB: 3900, totalMiB: 23040, util: 22 }, cameras: [{ id: 88, checksToday: 80, emptyChecksToday: 11, visitsToday: 4, alerts: { days: 30, allowed: 41, held: 17, reviewedAllowed: 12, notAnimalAllowed: 5, unknownAllowed: 2, confirmedHeld: 3 } }, { id: 103, checksToday: 26, emptyChecksToday: 5, visitsToday: 2, alerts: { days: 30, allowed: 9, held: 0, reviewedAllowed: 0, notAnimalAllowed: 0, unknownAllowed: 1, confirmedHeld: 0 } }, { id: 104, checksToday: 18, emptyChecksToday: 2, visitsToday: 1 }], storage: { dbMB: 41.4, mediaMB: 98.2, budgetMB: 300 }, clips: { stored: { count: 312, bytes: 1_400_000_000 } }, birdnet: { online: true, lastHeardAt: new Date(now - 11 * 60_000).toISOString() }, corrections: { total: 18, sinceRetrain: 4 } };
+const health: Health = { detector: { name: "EVA Wildlife", provider: "ONNX", avgMs: 38, checksToday: 124 }, gpu: { usedMiB: 3900, totalMiB: 23040, util: 22 }, cameras: [{ id: 88, checksToday: 80, emptyChecksToday: 11, visitsToday: 4, alerts: { days: 30, allowed: 41, held: 17, reviewedAllowed: 12, notAnimalAllowed: 5, unknownAllowed: 2, confirmedHeld: 3 }, checker: { mode: "auto", state: "active", learning: { real: 120, notAnimal: 85, need: 30 }, activeSince: now - 3 * 86_400_000, passedOn: { real: 34, notAnimal: 41, dates: 12, held: 19 } } }, { id: 103, checksToday: 26, emptyChecksToday: 5, visitsToday: 2, alerts: { days: 30, allowed: 9, held: 0, reviewedAllowed: 0, notAnimalAllowed: 0, unknownAllowed: 1, confirmedHeld: 0 }, checker: { mode: "auto", state: "learning", learning: { real: 12, notAnimal: 45, need: 30 } } }, { id: 104, checksToday: 18, emptyChecksToday: 2, visitsToday: 1, checker: { mode: "off", state: "off", learning: { real: 0, notAnimal: 0, need: 30 } } }], storage: { dbMB: 41.4, mediaMB: 98.2, budgetMB: 300 }, clips: { stored: { count: 312, bytes: 1_400_000_000 } }, birdnet: { online: true, lastHeardAt: new Date(now - 11 * 60_000).toISOString() }, corrections: { total: 18, sinceRetrain: 4 } };
 
 // ---- reference recordings: what `kestrel/species/reference` answers (Xeno-canto, or iNaturalist when there is no key) ------------------------------
 // The panel never talks to those sites: every clip is a signed media link (`species_sound`), which dev/serve.mjs answers with dev/fixtures/call.mp3.
@@ -230,7 +231,7 @@ function referenceAnswer(name: string): ReferenceSounds {
 // in sessionStorage for this tab, and are removed from the address, so the panel's own addresses stay exactly /kestrel/<view>[?s=|?v=] and a
 // reload keeps the theme and the signing epoch (the server did not restart because the page did).
 const SETTINGS_KEY = "kestrel-harness";
-const SETTING_NAMES = ["theme", "epoch", "toolbar", "sidebar", "kiosk", "safe", "latency", "admin", "clipfail", "clipdelay", "clip", "keep", "bench", "quiet", "cards", "fail", "about", "spectrogram", "recordings", "retentionfail", "alerts"];
+const SETTING_NAMES = ["theme", "epoch", "toolbar", "sidebar", "kiosk", "safe", "latency", "admin", "clipfail", "clipdelay", "clip", "keep", "bench", "quiet", "cards", "fail", "about", "spectrogram", "recordings", "retentionfail", "alerts", "stale", "checker"];
 const settings0: Record<string, string> = (() => {
   try { return JSON.parse(window.sessionStorage.getItem(SETTINGS_KEY) ?? "{}") as Record<string, string>; } catch { return {}; }
 })();
@@ -282,7 +283,7 @@ const speciesList = (): Species[] => [...benchSpecies, ...species.filter((item) 
 
 // ---- the camera-alert review (`kestrel/review` with scope camera_alerts) --------------------------------------------------------------------------------
 // Harness settings: `alerts=empty` is a queue with nothing in it; `fail=alertsave` makes saving an answer fail; `fail=alerts` makes loading the queue fail. The last card has no picture.
-const alertVisit = (n: number, species: string, extra: Partial<Visit> = {}): Visit => ({ ...createVisit(), id: `fx-alert-${n}`, camera: { id: 88, name: "Backyard" }, startedAt: now - n * 37 * 60_000, species, grp: "mammal", status: "auto", score: 0.7, heard: null, firstEver: false, clip: { state: "none" }, suggestions: [{ species: "Common Raccoon", why: "model" }], snapshot: media("snapshot", `fx-alert-${n}`), crop: media("crop", `fx-alert-${n}`), seenAlert: { allowed: true, reason: "allowed" }, ...extra });
+const alertVisit = (n: number, species: string, extra: Partial<Visit> = {}): Visit => ({ ...createVisit(), id: `fx-alert-${n}`, camera: { id: 88, name: "Backyard" }, startedAt: now - n * 37 * 60_000, species, grp: "mammal", status: "auto", score: 0.7, heard: null, firstEver: false, clip: { state: "none" }, suggestions: [{ species: "Common Raccoon", why: "model" }], snapshot: media("snapshot", `fx-alert-${n}`), crop: media("crop", `fx-alert-${n}`), seenAlert: { allowed: true, reason: "allowed" }, cropRevision: 1, ...extra });
 const alertSeed = (): Visit[] => setting("alerts") === "empty" ? [] : [
   alertVisit(1, "Eastern Gray Squirrel"),
   alertVisit(2, "Unidentified animal", { seenAlert: { allowed: false, reason: "unnamed" }, score: 0.4 }),
@@ -294,8 +295,15 @@ const alertQueue: Visit[] = alertSeed();
 const alertDone = new Map<string, Visit>();
 const alertId = (message: Record<string, unknown>): boolean => alertQueue.some((item) => item.id === message.visit_id) || alertDone.has(String(message.visit_id));
 
+/** `stale=picture`: the queue is served with picture revision 1 while the server's pictures are already at revision 2, as after a better detection replaced them. */
+const serverRevision = (): number => setting("stale") === "picture" ? 2 : 1;
+
 function answerAlert(type: string, message: Record<string, unknown>): unknown {
   const id = String(message.visit_id);
+  if (type === "kestrel/visit") {
+    const item = alertQueue.find((candidate) => candidate.id === id) ?? alertDone.get(id);
+    return item && { ...item, cropRevision: serverRevision() };
+  }
   if (type === "kestrel/visit/undo") {
     const before = alertDone.get(id);
     if (!before) throw Object.assign(new Error("Undo window has expired"), { code: "conflict" });
@@ -307,6 +315,7 @@ function answerAlert(type: string, message: Record<string, unknown>): unknown {
   const at = alertQueue.findIndex((item) => item.id === id);
   if (at < 0) throw Object.assign(new Error("Visit not found"), { code: "not_found" });
   const current = alertQueue[at];
+  if (message.crop_revision !== undefined && message.crop_revision !== serverRevision()) throw Object.assign(new Error("Kestrel returned HTTP 409"), { code: "conflict" });
   const target = type === "kestrel/visit/confirm" ? current.species : String(message.species ?? "unknown");
   if (type === "kestrel/visit/confirm" && (target === "not_animal" || target === "unknown")) throw Object.assign(new Error("Pick a species instead"), { code: "invalid_format" });
   alertQueue.splice(at, 1);
@@ -318,7 +327,7 @@ function answer(message: Record<string, unknown>): unknown {
   const type = String(message.type ?? "");
   let result: unknown;
   if (type === "kestrel/cameras") result = cameras;
-    else if ((type === "kestrel/visit/correct" || type === "kestrel/visit/confirm" || type === "kestrel/visit/undo") && alertId(message)) result = answerAlert(type, message);
+    else if ((type === "kestrel/visit/correct" || type === "kestrel/visit/confirm" || type === "kestrel/visit/undo" || type === "kestrel/visit") && alertId(message)) result = answerAlert(type, message);
     else if (type === "kestrel/review" && message.scope === "camera_alerts") {
       if (fails("alerts")) throw new Error("Kestrel could not load the alert queue");
       result = { items: alertQueue.filter((item) => !message.camera_id || String(item.camera.id) === message.camera_id) };
@@ -380,9 +389,9 @@ function answer(message: Record<string, unknown>): unknown {
     }
     else if (type === "kestrel/species/reference") result = referenceAnswer(String(message.species ?? ""));
     else if (type === "kestrel/labels") result = species.map((item) => item.species).concat(["House Finch", "Blue Jay", "Common Raccoon"]);
-    else if (type === "kestrel/health") result = health;
-    else if (type === "kestrel/settings/get") result = settings;
-    else if (type === "kestrel/settings/set") { settings = { ...settings, ...(message.settings as Partial<Settings>) }; window.sessionStorage.setItem(MODES_KEY, JSON.stringify(settings.seenAlertModes ?? {})); result = settings; }
+    else if (type === "kestrel/health") result = setting("checker") === "none" ? { ...health, cameras: health.cameras.map(({ checker: _checker, ...rest }) => rest) } : health;
+    else if (type === "kestrel/settings/get") result = setting("checker") === "none" ? { ...settings, seenCheckerModes: undefined } : settings;
+    else if (type === "kestrel/settings/set") { if (fails("settingsave")) throw new Error("Kestrel could not save that"); settings = { ...settings, ...(message.settings as Partial<Settings>) }; window.sessionStorage.setItem(MODES_KEY, JSON.stringify(settings.seenAlertModes ?? {})); window.sessionStorage.setItem(CHECKER_KEY, JSON.stringify(settings.seenCheckerModes ?? {})); result = settings; }
     else if (type === "kestrel/range_filter/get") result = rangeFilter;
     else if (type === "kestrel/range_filter/set") {
       const threshold = Number(message.threshold);
